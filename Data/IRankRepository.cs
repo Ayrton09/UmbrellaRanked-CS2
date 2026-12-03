@@ -17,6 +17,8 @@ public interface IRankRepository : IAsyncDisposable
 
     Task<int?> GetRankPositionAsync(string steamId, int minimumKills, RankingMode rankingMode, int hideInactiveDays, CancellationToken cancellationToken);
 
+    Task<IReadOnlyDictionary<string, int>> GetRankPositionsAsync(IReadOnlyCollection<string> steamIds, int minimumKills, RankingMode rankingMode, int hideInactiveDays, CancellationToken cancellationToken);
+
     Task<IReadOnlyList<TopEntry>> GetTopPlayersAsync(int minimumKills, int limit, RankingMode rankingMode, int hideInactiveDays, CancellationToken cancellationToken);
 
     Task<IReadOnlyList<PlaytimeTopEntry>> GetTopPlaytimeAsync(int limit, int hideInactiveDays, CancellationToken cancellationToken);

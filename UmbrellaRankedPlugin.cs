@@ -14,6 +14,7 @@ using Microsoft.Extensions.Logging;
 using UmbrellaRanked.Config;
 using UmbrellaRanked.Core;
 using UmbrellaRanked.Data;
+using UmbrellaRanked.Integrations;
 using UmbrellaRanked.Menus;
 using UmbrellaRanked.Models;
 using UmbrellaRanked.Utils;
@@ -90,8 +91,11 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
     private readonly Dictionary<int, PendingIdentity> _pendingIdentitySlots = new();
     private long _lastLoadRetryScanTick;
 
+    // Null unless Cs2Tags.Enabled is true: with the integration off nothing of it runs.
+    private RankTagService? _rankTagService;
+
     public override string ModuleName => "Umbrella Ranked System";
-    public override string ModuleVersion => "1.4.0";
+    public override string ModuleVersion => "1.4.1";
     public override string ModuleAuthor => "Ayrton09";
     public override string ModuleDescription => string.Empty;
 
@@ -112,6 +116,11 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         config.DisabledRankMapPatterns ??= [];
         config.Points ??= new UmbrellaRankedConfig.PointsSettings();
         config.Top1Sound ??= new UmbrellaRankedConfig.Top1SoundSettings();
+        config.Cs2Tags ??= new UmbrellaRankedConfig.Cs2TagsSettings();
+        foreach (var warning in UmbrellaRankedConfig.Cs2TagsSettings.Normalize(config.Cs2Tags))
+        {
+            Logger.LogWarning("{Warning}", warning);
+        }
         config.DisabledRankMapPatterns = config.DisabledRankMapPatterns
             .Where(pattern => !string.IsNullOrWhiteSpace(pattern))
             .Select(pattern => pattern.Trim())
@@ -343,6 +352,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         _rankService = new RankService(_repository, _sessionService, _weaponStatsService, Logger);
         _autosaveService = new AutosaveService(this, _sessionService, _rankService, Logger);
         _wasdMenuService = new WasdMenuService { CloseLabel = player => T(player, "menu.close") };
+        _rankTagService = Config.Cs2Tags.Enabled ? CreateRankTagService() : null;
 
         try
         {
@@ -441,6 +451,29 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         _pruneTimer?.Kill();
         _pruneTimer = null;
 
+        try
+        {
+            _rankTagService?.ReleaseAll();
+        }
+        catch (Exception exception)
+        {
+            Logger.LogWarning(exception, "Failed to take back the cs2-tags rank tags on unload.");
+        }
+        finally
+        {
+            // Always, so the bridge unsubscribes from cs2-tags.
+            try
+            {
+                _rankTagService?.Dispose();
+            }
+            catch (Exception exception)
+            {
+                Logger.LogWarning(exception, "Failed to detach the cs2-tags integration on unload.");
+            }
+        }
+
+        _rankTagService = null;
+
         _wasdMenuService?.CloseAll();
         _autosaveService?.Stop();
 
@@ -467,6 +500,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
     [GameEventHandler]
     public HookResult OnPlayerConnectFull(EventPlayerConnectFull @event, GameEventInfo info)
     {
+        _rankTagService?.RequestApply();
         if (IsRealPlayer(@event.Userid))
         {
             StartPlayerLoad(@event.Userid!);
@@ -734,6 +768,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
 
     private void OnClientDisconnect(int playerSlot)
     {
+        _rankTagService?.Forget(playerSlot);
         _pendingIdentitySlots.Remove(playerSlot);
 
         if (_sessionService == null)
@@ -825,6 +860,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         _matchResultRecorded = false;
         _roundParticipation.ClearMatch();
         ResetObjectiveRoundState();
+        _rankTagService?.RequestApply();
     }
 
     private void ResetObjectiveRoundState()
@@ -885,10 +921,13 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         _wasdMenuService?.OnTick();
         LoadConnectedPlayersWhenGlobalsAreReady();
         RetryPendingLoads();
+        _rankTagService?.OnTick();
     }
 
     private void OnClientAuthorized(int playerSlot, SteamID steamId)
     {
+        _rankTagService?.RequestApply();
+
         // A player who reached connect_full before Steam authorized them is loaded as
         // soon as the authorization arrives instead of waiting for the next scan.
         if (_isUnloading || !_pendingIdentitySlots.ContainsKey(playerSlot))
@@ -1084,6 +1123,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         Reply(player, commandInfo, $"Players: connected {sessions.ConnectedPlayers}, loaded {sessions.LoadedSessions}, loading {sessions.LoadingSessions}, sessions {sessions.TotalSessions}");
         Reply(player, commandInfo, $"Pending saves: {sessions.PendingSaveSessions} | Autosave: {(autosave.IsRunning ? "on" : "off")} | Menus: {activeMenus}");
         Reply(player, commandInfo, $"Top cache: {rankStatus.CachedLeaderboardCount} entries | TTL: {Config.TopCacheSeconds:n0}s | Last refresh: {FormatStatusTime(rankStatus.LastCacheRefreshUtc)}");
+        Reply(player, commandInfo, $"cs2-tags: {(Config.Cs2Tags.Enabled ? _rankTagService?.StatusLine() ?? "off" : "off")}");
         Reply(player, commandInfo, $"Last autosave OK: {FormatStatusTime(autosave.LastSuccessUtc)} | Last error: {(string.IsNullOrWhiteSpace(autosave.LastError) ? "none" : autosave.LastError)}");
     }
 
@@ -1150,6 +1190,12 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
 
             QueueForSession(session, player =>
             {
+                if (_rankTagService != null)
+                {
+                    _rankTagService.ReportPosition(session.SteamId, positionValue);
+                    _rankTagService.RequestApply();
+                }
+
                 var playtime = _playtimeService!.Format(player, stats.PlaytimeSeconds);
 
                 if (positionValue > 0)
@@ -1419,6 +1465,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         switch (outcome)
         {
             case ResetRankOutcome.Success:
+                _rankTagService?.RequestRefresh();
                 QueueForSession(session, player => PrintLocalized(player, "reset.success"));
                 break;
             case ResetRankOutcome.OnCooldown:
@@ -1524,6 +1571,11 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
                 _shutdownToken);
 
             Logger.LogInformation("Inactive player prune completed. Removed {DeletedPlayers} player(s).", deletedPlayers);
+
+            if (deletedPlayers > 0)
+            {
+                _rankTagService?.RequestRefresh();
+            }
 
             if (showStartedMessage && steamIdForReply != null)
             {
@@ -2191,6 +2243,15 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         AddCommandListener("say", (player, info) => OnSayCommand(player, info), HookMode.Pre);
         AddCommandListener("say_team", (player, info) => OnSayCommand(player, info), HookMode.Pre);
 
+        if (_rankTagService != null)
+        {
+            // cs2-tags rebuilds its tags on these reloads and may drop what was applied.
+            // Distinct lambdas for the same reason as the say listeners above.
+            AddCommandListener("css_tags_reload", (player, info) => OnCs2TagsReloaded(), HookMode.Post);
+            AddCommandListener("css_admins_reload", (player, info) => OnCs2TagsReloaded(), HookMode.Post);
+            AddCommandListener("css_groups_reload", (player, info) => OnCs2TagsReloaded(), HookMode.Post);
+        }
+
         RegisterListener<Listeners.OnClientDisconnect>(OnClientDisconnect);
         RegisterListener<Listeners.OnMapStart>(OnMapStart);
         RegisterListener<Listeners.OnMapEnd>(OnMapEnd);
@@ -2208,6 +2269,41 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         }
 
         Logger.LogInformation("Runtime CVar css_rank_enabled changed to {Enabled}.", enabled);
+        _rankTagService?.RequestApply();
+    }
+
+    private HookResult OnCs2TagsReloaded()
+    {
+        _rankTagService?.RequestApply();
+        return HookResult.Continue;
+    }
+
+    private RankTagService CreateRankTagService()
+    {
+        return new RankTagService(
+            Config.Cs2Tags,
+            _rankService!,
+            _sessionService!,
+            Logger,
+            () => TryGetRealPlayers(out var players) ? players : null,
+            IsCompetitiveRankingEnabledForCurrentMap,
+            () => Config.MinimumKillsRequired,
+            () => Config.RankingMode,
+            GetHiddenInactiveDays,
+            RunBackground,
+            EnqueueMainThreadAction,
+            _shutdownToken);
+    }
+
+    public override void OnAllPluginsLoaded(bool hotReload)
+    {
+        // Runs at boot and on a file watcher reload, not on a manual css_plugins load, so
+        // the link to cs2-tags is also made lazily. This only logs the state early.
+        if (_rankTagService != null)
+        {
+            _rankTagService.EnsureBridgeForStatus();
+            _rankTagService.RequestApply();
+        }
     }
 
     private void CloseCompetitiveRankMenus()
@@ -2276,6 +2372,8 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         {
             return;
         }
+
+        _rankTagService?.RequestRefresh();
 
         if (!IsCompetitiveRankingEnabledForCurrentMap() || Config.TopAnnouncementThreshold <= 0 || _sessionService == null)
         {

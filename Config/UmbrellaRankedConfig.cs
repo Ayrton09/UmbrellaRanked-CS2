@@ -79,6 +79,9 @@ public sealed class UmbrellaRankedConfig : BasePluginConfig
     [JsonPropertyName("Top1Sound")]
     public Top1SoundSettings Top1Sound { get; set; } = new();
 
+    [JsonPropertyName("Cs2Tags")]
+    public Cs2TagsSettings Cs2Tags { get; set; } = new();
+
     public sealed class MySqlConnectionSettings
     {
         [JsonPropertyName("Host")]
@@ -197,5 +200,56 @@ public sealed class UmbrellaRankedConfig : BasePluginConfig
 
         [JsonPropertyName("Pitch")]
         public float Pitch { get; set; } = 0.0f;
+    }
+
+    public sealed class Cs2TagsSettings
+    {
+        public const double MinRefreshIntervalSeconds = 15.0;
+        public const double MaxRefreshIntervalSeconds = 3600.0;
+
+        [JsonPropertyName("Enabled")]
+        public bool Enabled { get; set; } = false;
+
+        [JsonPropertyName("ScoreTag")]
+        public string ScoreTag { get; set; } = "Top {position}";
+
+        [JsonPropertyName("ChatTag")]
+        public string ChatTag { get; set; } = string.Empty;
+
+        [JsonPropertyName("MaxPosition")]
+        public int MaxPosition { get; set; } = 0;
+
+        [JsonPropertyName("RefreshIntervalSeconds")]
+        public double RefreshIntervalSeconds { get; set; } = 60.0;
+
+        // Fixes invalid values in place and returns the warnings to log. The templates are
+        // never trimmed: a space around the position is a legitimate choice.
+        public static IReadOnlyList<string> Normalize(Cs2TagsSettings settings)
+        {
+            var warnings = new List<string>();
+            settings.ScoreTag ??= string.Empty;
+            settings.ChatTag ??= string.Empty;
+
+            if (settings.MaxPosition < 0)
+            {
+                settings.MaxPosition = 0;
+            }
+
+            var interval = settings.RefreshIntervalSeconds;
+            if (double.IsNaN(interval) || double.IsInfinity(interval))
+            {
+                interval = 60.0;
+            }
+
+            settings.RefreshIntervalSeconds = Math.Clamp(interval, MinRefreshIntervalSeconds, MaxRefreshIntervalSeconds);
+
+            if (settings.Enabled && settings.ScoreTag.Length == 0 && settings.ChatTag.Length == 0)
+            {
+                warnings.Add("Cs2Tags.Enabled is true but ScoreTag and ChatTag are both empty, so the integration is disabled.");
+                settings.Enabled = false;
+            }
+
+            return warnings;
+        }
     }
 }

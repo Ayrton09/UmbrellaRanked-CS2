@@ -181,6 +181,50 @@ internal abstract class DapperRankRepositoryBase : IRankRepository
             cancellationToken: cancellationToken));
     }
 
+    // Batch version of GetRankPositionAsync with the same semantics (0 below the kills
+    // threshold, Hide only filters the players counted above, never the player asked about).
+    // Ids that are not in the table are simply absent from the result.
+    public async Task<IReadOnlyDictionary<string, int>> GetRankPositionsAsync(IReadOnlyCollection<string> steamIds, int minimumKills, RankingMode rankingMode, int hideInactiveDays, CancellationToken cancellationToken)
+    {
+        var result = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (steamIds.Count == 0)
+        {
+            return result;
+        }
+
+        var comparisonSql = GetRankComparisonSql(rankingMode);
+        var activeFilter = hideInactiveDays > 0 ? $"AND {GetActivePredicate("other.last_seen")}" : string.Empty;
+        var sql = $"""
+            SELECT
+                me.steamid AS SteamId,
+                CASE
+                    WHEN me.kills >= @MinimumKills THEN 1 + (
+                        SELECT COUNT(*)
+                        FROM ur_cs2_player_stats other
+                        WHERE other.kills >= @MinimumKills
+                          {activeFilter}
+                          AND ({comparisonSql})
+                    )
+                    ELSE 0
+                END AS Position
+            FROM ur_cs2_player_stats me
+            WHERE me.steamid IN @SteamIds;
+            """;
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        var rows = await connection.QueryAsync<RankPositionEntry>(new CommandDefinition(
+            sql,
+            new { SteamIds = steamIds.ToArray(), MinimumKills = minimumKills, ActiveCutoff = GetInactiveCutoff(hideInactiveDays) },
+            cancellationToken: cancellationToken));
+
+        foreach (var row in rows)
+        {
+            result[row.SteamId] = (int)Math.Min(row.Position, int.MaxValue);
+        }
+
+        return result;
+    }
+
     public async Task<IReadOnlyList<TopEntry>> GetTopPlayersAsync(int minimumKills, int limit, RankingMode rankingMode, int hideInactiveDays, CancellationToken cancellationToken)
     {
         var orderSql = GetRankOrderSql(rankingMode);

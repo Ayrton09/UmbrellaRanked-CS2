@@ -280,6 +280,11 @@ public sealed class RankService
         return _repository.GetRankPositionAsync(steamId, minimumKills, rankingMode, hideInactiveDays, cancellationToken);
     }
 
+    public Task<IReadOnlyDictionary<string, int>> GetRankPositionsAsync(IReadOnlyCollection<string> steamIds, int minimumKills, RankingMode rankingMode, int hideInactiveDays, CancellationToken cancellationToken)
+    {
+        return _repository.GetRankPositionsAsync(steamIds, minimumKills, rankingMode, hideInactiveDays, cancellationToken);
+    }
+
     public Task<IReadOnlyList<TopEntry>> GetTopPlayersAsync(int minimumKills, int limit, RankingMode rankingMode, int hideInactiveDays, CancellationToken cancellationToken)
     {
         return _repository.GetTopPlayersAsync(minimumKills, limit, rankingMode, hideInactiveDays, cancellationToken);

@@ -68,6 +68,13 @@
     "ResourcePath": "",
     "Volume": 0.3,
     "Pitch": 0.0
+  },
+  "Cs2Tags": {
+    "Enabled": false,
+    "ScoreTag": "Top {position}",
+    "ChatTag": "",
+    "MaxPosition": 0,
+    "RefreshIntervalSeconds": 60.0
   }
 }
 
