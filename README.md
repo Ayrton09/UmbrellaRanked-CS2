@@ -29,7 +29,7 @@
 - [Commands and console variable](#commands-and-console-variable)
 - [Menu controls](#menu-controls)
 - [Configuration](#configuration)
-- [cs2-tags integration](#cs2-tags-integration)
+- [Umbrella Tags integration](#umbrella-tags-integration)
 - [Points](#points)
 - [How players are identified](#how-players-are-identified)
 - [Diagnostics](#diagnostics)
@@ -128,7 +128,7 @@ Replace the plugin folder contents with the new release (keep `data/` if you use
 **From 1.4.0 to 1.4.1**
 
 - No database, `lang/` or dependency changes.
-- New optional `Cs2Tags` section (off by default, nothing changes if you leave it alone) that shows the rank position on the cs2-tags tag. See [cs2-tags integration](#cs2-tags-integration).
+- New optional `Cs2Tags` section (off by default, nothing changes if you leave it alone) that shows the rank position as the player's [Umbrella Tags](https://github.com/Ayrton09/UmbrellaTags-CS2) tag. See [Umbrella Tags integration](#umbrella-tags-integration).
 
 **From 1.3.x to 1.4.0**
 
@@ -314,11 +314,11 @@ In `SoundEvent` mode the precached resource is `ResourcePath` exactly as written
 
 The recommended `SoundEvent` setup is a sound event file in `ResourcePath` (for example `soundevents/my_sounds.vsndevts`) and the name of an event defined in it in `Value`. A plain sound file path in `Value` gets precached, but emitting it as an event is not guaranteed to play; use `ClientCommand` for plain sound files.
 
-### cs2-tags integration
+### Umbrella Tags integration
 
-Optional and off by default. When [cs2-tags](https://github.com/M-archand/cs2-tags) gives a player its `[Default]` tag, Umbrella Ranked can show the player's rank position on it, for example `Top 12` in the scoreboard clan tag slot, and optionally in front of their chat messages.
+Optional and off by default. When [Umbrella Tags](https://github.com/Ayrton09/UmbrellaTags-CS2) gives a player its `[Default]` tag, Umbrella Ranked can show the player's rank position on it, for example `Top 12` in the scoreboard clan tag slot, and optionally in front of their chat messages.
 
-Requirements: the **M-archand fork of cs2-tags, version 1.2.1 or newer** (`https://github.com/M-archand/cs2-tags`). The archived `CounterStrike2-Plugins-Archive/cs2-tags` does not work: it lacks the API the integration needs, and the log says `too old`. Umbrella Ranked does not ship or reference any cs2-tags file. It finds cs2-tags at runtime, so a server without cs2-tags is not affected: with `Enabled` on and cs2-tags missing the plugin logs one warning and carries on.
+Requirements: **[Umbrella Tags](https://github.com/Ayrton09/UmbrellaTags-CS2)**. Umbrella Ranked talks to it through the cs2-tags API (`TagsApi`) that Umbrella Tags ships, which is why the config section, the status line and the log call it cs2-tags. The original cs2-tags (now archived) does not work: it lacks the API the integration needs, and the log says `too old`. Umbrella Ranked does not ship or reference any Umbrella Tags file. It finds the API at runtime, so a server without Umbrella Tags is not affected: with `Enabled` on and Umbrella Tags missing the plugin logs one warning and carries on.
 
 ```json
 "Cs2Tags": {
@@ -334,27 +334,27 @@ Requirements: the **M-archand fork of cs2-tags, version 1.2.1 or newer** (`https
 | --- | --- | --- | --- |
 | `Enabled` | `false` | | Turns the integration on. It is also turned off, with a warning, when `ScoreTag` and `ChatTag` are both empty |
 | `ScoreTag` | `Top {position}` | any text | Text for the scoreboard tag. Empty leaves the scoreboard tag alone. CS2 shows it between brackets and drops a leading `#`, so `#{position}` would show as `[12]` |
-| `ChatTag` | empty | any text | Text for the chat tag. Empty leaves the chat tag alone. It accepts the color codes cs2-tags accepts |
+| `ChatTag` | empty | any text | Text for the chat tag. Empty leaves the chat tag alone. It accepts the color codes Umbrella Tags accepts |
 | `MaxPosition` | `0` | `0` or more | Only players at this position or better get a tag. `0` means everybody who is ranked |
-| `RefreshIntervalSeconds` | `60.0` | `15` to `3600` | How often positions are read from the database. Events (a player finishing loading, `!rrank`, a prune) also ask for a refresh, but those are merged into one query every 5 seconds at most, and nothing is read while cs2-tags is not loaded |
+| `RefreshIntervalSeconds` | `60.0` | `15` to `3600` | How often positions are read from the database. Events (a player finishing loading, `!rrank`, a prune) also ask for a refresh, but those are merged into one query every 5 seconds at most, and nothing is read while Umbrella Tags is not loaded |
 
 `{position}` is replaced by the player's position (case insensitive). The templates are used exactly as written, spaces included.
 
 Who gets a tag:
 
-- Only players whose tag in cs2-tags is the `[Default]` one. A player with a tag of their own (by SteamID, by `#group` or by `@permission`) is never touched, and if they receive one while a rank tag is shown, the rank tag is taken back.
+- Only players whose tag in Umbrella Tags is the `[Default]` one. A player with a tag of their own (by SteamID, by `#group` or by `@permission`) is never touched, and if they receive one while a rank tag is shown, the rank tag is taken back.
 - Only players who are ranked (they have at least `MinimumKillsRequired` kills) and are inside `MaxPosition`.
-- Bots get nothing, and cs2-tags does not tag players on `sv_lan` servers, so there is nothing to show there either.
+- Bots get nothing, and Umbrella Tags does not tag players on `sv_lan` servers or servers started with `-insecure`, so there is nothing to show there either.
 
 Behaviour to know about:
 
 - Positions are the ones saved in the database, the same ones `!rank` shows. They are read every `RefreshIntervalSeconds`, and sooner after a player finishes loading, a reset or a prune (never more than one query every 5 seconds), so a tag can lag behind by up to `RefreshIntervalSeconds`, except after `!rank`, which updates the player's tag at once.
 - When ranking is paused (`css_rank_enabled 0`, a map matching `DisabledRankMapPatterns`, or `Enabled` false), the rank tags are taken back and come back when ranking resumes.
 - After `!rrank` (or a prune) the tag goes away at the next refresh if the player is no longer ranked.
-- Unloading Umbrella Ranked takes its tags back. If cs2-tags is unloaded or hot reloaded, the integration notices on its own and applies the tags again once cs2-tags is back. `css_rank_status` shows the state in its `cs2-tags:` line.
+- Unloading Umbrella Ranked takes its tags back. If Umbrella Tags is unloaded or hot reloaded, the integration notices on its own and applies the tags again once Umbrella Tags is back. `css_rank_status` shows the state in its `cs2-tags:` line.
 - Another plugin that writes the same scoreboard or chat tag value wins: Umbrella Ranked notices that the value changed and leaves that player alone until they reconnect.
 - A short window exists: if a player gets a tag of their own by a way other than `css_tags_reload`, `css_groups_reload` or `css_admins_reload` under their default names (for example renamed commands, or another plugin calling `ReloadTags`), the rank tag can stay visible until the next refresh, which is at most `RefreshIntervalSeconds` away.
-- Replacing the cs2-tags `TagsApi.dll` with a different version needs a server restart.
+- Replacing the `TagsApi.dll` of Umbrella Tags with a different version needs a server restart.
 
 ## Points
 
@@ -446,7 +446,7 @@ Last autosave OK: 2026-08-27 01:13:44 UTC | Last error: none
 - **Competitive: off**: check `Enabled`, `css_rank_enabled` and `Map blocked`.
 - **loaded** lower than **connected** for a long time: the backend is not answering or a player is not authorized yet; see `Last error` and the log.
 - **Last error** set while **Last autosave OK** is stale: writes are failing and stats are only in memory.
-- **cs2-tags**: `off` (integration disabled), `missing` (cs2-tags is not installed), `too old` (not the M-archand fork 1.2.1 or newer), `waiting for cs2-tags` (installed but not loaded right now) or `bound, applied N, positions M, last refresh T` (working).
+- **cs2-tags**: `off` (integration disabled), `missing` (Umbrella Tags is not installed), `too old` (an old cs2-tags instead of Umbrella Tags), `waiting for cs2-tags` (installed but not loaded right now) or `bound, applied N, positions M, last refresh T` (working).
 
 The plugin logs to the normal CounterStrikeSharp logs in `addons/counterstrikesharp/logs/`.
 
@@ -469,7 +469,7 @@ In order of likelihood:
 Players need at least `MinimumKillsRequired` kills (never less than `100`). The same limit applies to the Top announcement.
 
 **I enabled `Cs2Tags` and I do not see my position.**
-Check `css_rank_status`, the `cs2-tags:` line. `missing` or `too old` means cs2-tags is not there or is the archived version (see [cs2-tags integration](#cs2-tags-integration)). If it says `bound`: you must be ranked (`MinimumKillsRequired` kills), be inside `MaxPosition`, have the `[Default]` tag (a tag of your own is never replaced), not be on an `sv_lan` server, and ranking must be on. The tag can take up to `RefreshIntervalSeconds` to appear; `!rank` shows it at once.
+Check `css_rank_status`, the `cs2-tags:` line. `missing` or `too old` means Umbrella Tags is not there or an old cs2-tags is installed instead (see [Umbrella Tags integration](#umbrella-tags-integration)). If it says `bound`: you must be ranked (`MinimumKillsRequired` kills), be inside `MaxPosition`, have the `[Default]` tag (a tag of your own is never replaced), not be on an `sv_lan` server, and ranking must be on. The tag can take up to `RefreshIntervalSeconds` to appear; `!rank` shows it at once.
 
 **`rank` says the data is still loading.**
 The load runs in the background right after the player joins, and a failed load is retried automatically (see above). If it never finishes, the database is unreachable: read `Last error` in `css_rank_status`.

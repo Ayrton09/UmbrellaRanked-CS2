@@ -75,7 +75,7 @@ internal sealed class Cs2TagsBridge
     public bool HasInstance => _instance != null;
 
     // Returns null when the integration cannot work in this process. reason is "missing"
-    // (TagsApi.dll not there), "too old" (not the M-archand fork 1.2.1 or newer) or
+    // (TagsApi.dll not there), "too old" (an old cs2-tags without the 1.2.1 API that Umbrella Tags ships) or
     // "unusable" (the API is there but some member we need is not).
     public static Cs2TagsBridge? TryCreate(ILogger logger, out string reason)
     {
@@ -109,7 +109,7 @@ internal sealed class Cs2TagsBridge
                 return null;
             }
 
-            // Markers of the fork 1.2.1: the per player reload and the host type exist only there.
+            // Markers of the 1.2.1 API: the per player reload and the host type exist only there.
             var player = typeof(CCSPlayerController);
             if (apiType.GetMethod("ReloadTags", [player]) == null || hostType == null)
             {

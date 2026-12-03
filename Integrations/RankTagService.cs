@@ -412,13 +412,13 @@ internal sealed class RankTagService
                 if (!_missingLogged)
                 {
                     _missingLogged = true;
-                    _logger.LogWarning("Cs2Tags is enabled but cs2-tags (TagsApi) is not installed. The integration stays off until it is installed.");
+                    _logger.LogWarning("Cs2Tags is enabled but Umbrella Tags (TagsApi) is not installed. The integration stays off until it is installed.");
                 }
 
                 break;
             case "too old":
                 _bridgeState = BridgeState.TooOld;
-                _logger.LogWarning("The installed cs2-tags is too old: the Cs2Tags integration needs the M-archand fork 1.2.1 or newer. The integration is off until the server restarts.");
+                _logger.LogWarning("The installed cs2-tags is too old: the Cs2Tags integration needs Umbrella Tags (https://github.com/Ayrton09/UmbrellaTags-CS2). The integration is off until the server restarts.");
                 break;
             default:
                 _bridgeState = BridgeState.Unusable;
