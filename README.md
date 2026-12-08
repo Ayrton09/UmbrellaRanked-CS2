@@ -125,6 +125,11 @@ Replace the plugin folder contents with the new release (keep `data/` if you use
 > [!IMPORTANT]
 > Always replace `lang/` too. A server language without its own file (German, French, Turkish...) falls back to the English texts, but a key missing from every file shows its raw name in chat.
 
+**From 1.5.0 to 1.5.1**
+
+- `PruneInactiveDays` now accepts any positive value with `PruneMode` `Hide` (for example `7` for a weekly ranking of active players). With `Delete` the minimum is still `35`, because deleted players cannot be recovered.
+- No `lang/`, database or dependency changes.
+
 **From 1.4.1 to 1.5.0**
 
 - Replace `lang/`: new `nearby.*` keys, and the leaderboard lines now use `top.value.points`, `top.value.kda`, `toptk.value` and `weapon.top.value` instead of the old `*.line.first` and `*.line.rest` keys. If you edited those texts, copy your changes to the new keys.
@@ -284,14 +289,14 @@ Notes:
 | Setting | Default | Limits | Description |
 | --- | --- | --- | --- |
 | `AutosaveIntervalSeconds` | `120.0` | `0` or at least `10` | Periodic save interval. `0` disables the periodic save (disconnect, map end and unload still save) |
-| `PruneInactiveDays` | `35` | `0` or `35` to `3650` | Delete or hide (see `PruneMode`) players unseen for this many days. `0` disables both |
+| `PruneInactiveDays` | `35` | `0`, or `35` to `3650` with `Delete`, or `1` to `3650` with `Hide` | Delete or hide (see `PruneMode`) players unseen for this many days. `0` disables both. With `Delete` a lower value is raised to `35` with a warning in the log |
 | `PruneMode` | `Delete` | `Delete` or `Hide` | `Delete` removes inactive players from the database. `Hide` keeps them and only leaves them out of `top`, `toptime`, `topweapons`, `toptk`, the join announcement and the position in `rank` |
 | `PruneOnStartup` | `false` | | Run a prune when the plugin loads |
 | `PruneCheckIntervalHours` | `6.0` | `0` or at least `0.1` | Scheduled prune interval. `0` disables the schedule |
 
 Pruning never touches players who are currently connected, and clears the leaderboard cache when it removes rows.
 
-In `Hide` mode the scheduled prune and `PruneOnStartup` do nothing, and a hidden player shows up again on their next save, as soon as they join and play. An unknown `PruneMode` value logs a warning and falls back to `Delete`.
+In `Hide` mode the scheduled prune and `PruneOnStartup` do nothing, and a hidden player shows up again on their next save, as soon as they join and play. Because nothing is lost, `Hide` accepts short windows such as `7` days, so the rankings only show the players who played that week. An unknown `PruneMode` value logs a warning and falls back to `Delete`.
 
 ### Database
 

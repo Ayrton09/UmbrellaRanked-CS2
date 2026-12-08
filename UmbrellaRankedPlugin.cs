@@ -27,7 +27,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
 {
     private const int ConfigVersion = 1;
     private const int MinimumAllowedKillsRequired = 100;
-    private const int MinimumAllowedPruneInactiveDays = 35;
+    private const int MinimumAllowedPruneInactiveDaysDelete = 35;
     private const int MaximumAllowedPruneInactiveDays = 3650;
     private const int LeaderboardNameCharacters = 20;
     private const double MinimumAllowedAutosaveIntervalSeconds = 10.0;
@@ -100,7 +100,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
     private IReadOnlyList<string> _nearbyCommandNames = [];
     private readonly HashSet<string> _nearbyChatWords = new(StringComparer.Ordinal);
 
-    public override string ModuleVersion => "1.5.0";
+    public override string ModuleVersion => "1.5.1";
     public override string ModuleAuthor => "Ayrton09";
     public override string ModuleDescription => string.Empty;
 
@@ -173,19 +173,29 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
             config.AutosaveIntervalSeconds = MinimumAllowedAutosaveIntervalSeconds;
         }
 
+        // PruneMode is validated first: the PruneInactiveDays floor depends on it.
+        if (!Enum.IsDefined(config.PruneMode))
+        {
+            Logger.LogWarning("PruneMode must be Delete or Hide. Falling back to Delete.");
+            config.PruneMode = PruneMode.Delete;
+        }
+
         if (config.PruneInactiveDays < 0)
         {
             Logger.LogWarning("PruneInactiveDays cannot be negative. Disabling the inactive player prune.");
             config.PruneInactiveDays = 0;
         }
-        else if (config.PruneInactiveDays > 0 && config.PruneInactiveDays < MinimumAllowedPruneInactiveDays)
+        else if (config.PruneMode == PruneMode.Delete
+            && config.PruneInactiveDays > 0
+            && config.PruneInactiveDays < MinimumAllowedPruneInactiveDaysDelete)
         {
-            // 0 keeps pruning disabled; only positive values are clamped to the safe floor.
+            // Delete is permanent, so it keeps a safe floor. Hide only hides players until they
+            // play again, so it accepts any positive value. 0 keeps the prune disabled.
             Logger.LogWarning(
-                "PruneInactiveDays cannot be lower than {Minimum}. Clamping to {Minimum}.",
-                MinimumAllowedPruneInactiveDays,
-                MinimumAllowedPruneInactiveDays);
-            config.PruneInactiveDays = MinimumAllowedPruneInactiveDays;
+                "PruneInactiveDays cannot be lower than {Minimum} when PruneMode is Delete, because deleted players cannot be recovered. Clamping to {Minimum}. Use PruneMode Hide for shorter windows.",
+                MinimumAllowedPruneInactiveDaysDelete,
+                MinimumAllowedPruneInactiveDaysDelete);
+            config.PruneInactiveDays = MinimumAllowedPruneInactiveDaysDelete;
         }
         else if (config.PruneInactiveDays > MaximumAllowedPruneInactiveDays)
         {
@@ -212,12 +222,6 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         {
             Logger.LogWarning("MySql.SslMode must be None, Preferred, Required, VerifyCA or VerifyFull. Falling back to Preferred.");
             config.MySql.SslMode = DatabaseSslMode.Preferred;
-        }
-
-        if (!Enum.IsDefined(config.PruneMode))
-        {
-            Logger.LogWarning("PruneMode must be Delete or Hide. Falling back to Delete.");
-            config.PruneMode = PruneMode.Delete;
         }
 
         if (config.PruneCheckIntervalHours < 0)
