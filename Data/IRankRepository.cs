@@ -21,6 +21,8 @@ public interface IRankRepository : IAsyncDisposable
 
     Task<IReadOnlyList<TopEntry>> GetTopPlayersAsync(int minimumKills, int limit, RankingMode rankingMode, int hideInactiveDays, CancellationToken cancellationToken);
 
+    Task<IReadOnlyList<RankWindowEntry>> GetRankWindowAsync(int minimumKills, int offset, int limit, RankingMode rankingMode, int hideInactiveDays, string alwaysVisibleSteamId, CancellationToken cancellationToken);
+
     Task<IReadOnlyList<PlaytimeTopEntry>> GetTopPlaytimeAsync(int limit, int hideInactiveDays, CancellationToken cancellationToken);
 
     Task<IReadOnlyList<string>> GetTrackedWeaponsAsync(CancellationToken cancellationToken);

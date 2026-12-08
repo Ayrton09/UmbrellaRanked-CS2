@@ -487,7 +487,14 @@ public sealed class WasdMenuService : IDisposable
                     ? selected ? "#a7f3d0" : "#f9fafb"
                     : "#9ca3af";
                 string prefix = selected ? ">" : " ";
-                lines.Add($"<font color='{color}'>{prefix} {Escape(CompactText(item.Text, MaxMenuLineCharacters))}</font>");
+                if (item.Segments is { Count: > 0 } segments)
+                {
+                    lines.Add($"<font color='{color}'>{Escape(prefix)}</font> {RenderSegments(segments, selected, color, MaxMenuLineCharacters)}");
+                }
+                else
+                {
+                    lines.Add($"<font color='{color}'>{prefix} {Escape(CompactText(item.Text, MaxMenuLineCharacters))}</font>");
+                }
             }
 
             lines.Add("<font color='#fcd34d'>W/S</font> <font color='#fcd34d'>A/D</font> <font color='#fcd34d'>E</font> <font color='#fcd34d'>R</font>");
@@ -596,6 +603,60 @@ public sealed class WasdMenuService : IDisposable
     {
         state.LastInputUtc = now;
         state.LastInteractionUtc = now;
+    }
+
+    // Draws colored pieces with one shared character budget, so a long line is cut the same
+    // way CompactText cuts a plain one. The highlighted piece takes the selection color.
+    private static string RenderSegments(IReadOnlyList<MenuTextSegment> segments, bool selected, string selectedColor, int maxCharacters)
+    {
+        var total = 0;
+        foreach (var segment in segments)
+        {
+            total += segment.Text.Length;
+        }
+
+        var budget = total <= maxCharacters ? int.MaxValue : Math.Max(0, maxCharacters - 3);
+        var builder = new System.Text.StringBuilder();
+        foreach (var segment in segments)
+        {
+            if (budget <= 0)
+            {
+                // The pieces before this one used the whole budget: mark the cut.
+                builder.Append("...");
+                break;
+            }
+
+            var text = segment.Text;
+            var cut = false;
+            if (text.Length > budget)
+            {
+                text = StringSanitizer.Truncate(text, budget) + "...";
+                cut = true;
+            }
+
+            budget = budget == int.MaxValue ? budget : budget - segment.Text.Length;
+            var color = selected && segment.Highlight ? selectedColor : segment.Color;
+            var bold = segment.Bold || (selected && segment.Highlight);
+            builder.Append("<font color='").Append(color).Append("'>");
+            if (bold)
+            {
+                builder.Append("<b>");
+            }
+
+            builder.Append(Escape(text));
+            if (bold)
+            {
+                builder.Append("</b>");
+            }
+
+            builder.Append("</font>");
+            if (cut)
+            {
+                break;
+            }
+        }
+
+        return builder.ToString();
     }
 
     private static string Escape(string value)

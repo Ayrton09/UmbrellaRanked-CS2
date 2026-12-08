@@ -280,6 +280,38 @@ public sealed class RankService
         return _repository.GetRankPositionAsync(steamId, minimumKills, rankingMode, hideInactiveDays, cancellationToken);
     }
 
+    // The caller's position plus the players ranked around them, in the same order and with
+    // the same numbering as the top list. Two queries can see different data if somebody
+    // saves in between, so the pair is retried once. Not cached on purpose.
+    public async Task<NearbyRanksResult> GetNearbyRanksAsync(string steamId, int minimumKills, RankingMode rankingMode, int hideInactiveDays, int range, CancellationToken cancellationToken)
+    {
+        var position = 0;
+        for (var attempt = 1; attempt <= 2; attempt++)
+        {
+            position = await _repository.GetRankPositionAsync(steamId, minimumKills, rankingMode, hideInactiveDays, cancellationToken) ?? 0;
+            if (position <= 0)
+            {
+                return new NearbyRanksResult(0, []);
+            }
+
+            var offset = Math.Max(0, position - 1 - 2 * range);
+            var rows = await _repository.GetRankWindowAsync(minimumKills, offset, 4 * range + 1, rankingMode, hideInactiveDays, steamId, cancellationToken);
+            var window = NearbyRankWindow.Select(rows, offset, steamId, range);
+            if (window.Count == 0)
+            {
+                continue;
+            }
+
+            var caller = window.First(row => row.IsCaller);
+            if (caller.Position == position || attempt == 2)
+            {
+                return new NearbyRanksResult(position, window);
+            }
+        }
+
+        return new NearbyRanksResult(position, []);
+    }
+
     public Task<IReadOnlyDictionary<string, int>> GetRankPositionsAsync(IReadOnlyCollection<string> steamIds, int minimumKills, RankingMode rankingMode, int hideInactiveDays, CancellationToken cancellationToken)
     {
         return _repository.GetRankPositionsAsync(steamIds, minimumKills, rankingMode, hideInactiveDays, cancellationToken);

@@ -254,6 +254,43 @@ internal abstract class DapperRankRepositoryBase : IRankRepository
         return rows.ToList();
     }
 
+    // A slice of the same ordered set GetTopPlayersAsync lists, starting at the zero based
+    // offset. The player asked about stays visible even when Hide would filter them out.
+    public async Task<IReadOnlyList<RankWindowEntry>> GetRankWindowAsync(int minimumKills, int offset, int limit, RankingMode rankingMode, int hideInactiveDays, string alwaysVisibleSteamId, CancellationToken cancellationToken)
+    {
+        if (limit <= 0)
+        {
+            return [];
+        }
+
+        var orderSql = GetRankOrderSql(rankingMode);
+        var activeFilter = hideInactiveDays > 0 ? $"AND ({GetActivePredicate("last_seen")} OR steamid = @SteamId)" : string.Empty;
+        var sql = $"""
+            SELECT
+                steamid AS SteamId,
+                COALESCE(NULLIF(name, ''), 'Unknown') AS Name,
+                COALESCE(kills, 0) AS Kills,
+                COALESCE(deaths, 0) AS Deaths,
+                COALESCE(assists, 0) AS Assists,
+                COALESCE(points, 0) AS Points,
+                ((COALESCE(kills, 0) + COALESCE(assists, 0)) * 1.0e0 / CASE WHEN COALESCE(deaths, 0) = 0 THEN 1 ELSE deaths END) AS Kda,
+                COALESCE(playtime, 0) AS PlaytimeSeconds
+            FROM ur_cs2_player_stats
+            WHERE kills >= @MinimumKills
+              {activeFilter}
+            ORDER BY {orderSql}
+            LIMIT @Limit OFFSET @Offset;
+            """;
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        var rows = await connection.QueryAsync<RankWindowEntry>(new CommandDefinition(
+            sql,
+            new { MinimumKills = minimumKills, Limit = limit, Offset = Math.Max(0, offset), SteamId = alwaysVisibleSteamId, ActiveCutoff = GetInactiveCutoff(hideInactiveDays) },
+            cancellationToken: cancellationToken));
+
+        return rows.ToList();
+    }
+
     public async Task<IReadOnlyList<PlaytimeTopEntry>> GetTopPlaytimeAsync(int limit, int hideInactiveDays, CancellationToken cancellationToken)
     {
         var activeFilter = hideInactiveDays > 0 ? $"WHERE {GetActivePredicate("last_seen")}" : string.Empty;
@@ -579,7 +616,8 @@ internal abstract class DapperRankRepositoryBase : IRankRepository
               kills DESC,
               assists DESC,
               playtime DESC,
-              name ASC
+              name ASC,
+              steamid ASC
               """
             : """
               ((COALESCE(kills, 0) + COALESCE(assists, 0)) * 1.0e0 / CASE WHEN COALESCE(deaths, 0) = 0 THEN 1 ELSE deaths END) DESC,
@@ -587,7 +625,8 @@ internal abstract class DapperRankRepositoryBase : IRankRepository
               assists DESC,
               points DESC,
               playtime DESC,
-              name ASC
+              name ASC,
+              steamid ASC
               """;
     }
 

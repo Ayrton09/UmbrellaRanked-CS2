@@ -95,7 +95,12 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
     private RankTagService? _rankTagService;
 
     public override string ModuleName => "Umbrella Ranked System";
-    public override string ModuleVersion => "1.4.1";
+    // Names registered for the nearby ranks command (without css_), for the status line and
+    // the bare chat words. Filled once in RegisterPluginCallbacks.
+    private IReadOnlyList<string> _nearbyCommandNames = [];
+    private readonly HashSet<string> _nearbyChatWords = new(StringComparer.Ordinal);
+
+    public override string ModuleVersion => "1.5.0";
     public override string ModuleAuthor => "Ayrton09";
     public override string ModuleDescription => string.Empty;
 
@@ -118,6 +123,11 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         config.Top1Sound ??= new UmbrellaRankedConfig.Top1SoundSettings();
         config.Cs2Tags ??= new UmbrellaRankedConfig.Cs2TagsSettings();
         foreach (var warning in UmbrellaRankedConfig.Cs2TagsSettings.Normalize(config.Cs2Tags))
+        {
+            Logger.LogWarning("{Warning}", warning);
+        }
+        config.NearbyRanks ??= new UmbrellaRankedConfig.NearbyRanksSettings();
+        foreach (var warning in UmbrellaRankedConfig.NearbyRanksSettings.Normalize(config.NearbyRanks))
         {
             Logger.LogWarning("{Warning}", warning);
         }
@@ -965,6 +975,35 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         RunBackground(() => ExecuteRankCommandAsync(session), "rank command");
     }
 
+    private static int IndexOfRow(IReadOnlyList<NearbyRankRow> rows, NearbyRankRow target)
+    {
+        for (var i = 0; i < rows.Count; i++)
+        {
+            if (ReferenceEquals(rows[i], target))
+            {
+                return i;
+            }
+        }
+
+        return -1;
+    }
+
+    private void OnNearbyRanksCommand(CCSPlayerController? player, CommandInfo commandInfo)
+    {
+        if (!TryPrepareLoadedPlayerCommand(player, out var session))
+        {
+            return;
+        }
+
+        if (!IsCompetitiveRankingEnabledForCurrentMap())
+        {
+            PrintLocalized(player!, "rank.disabled");
+            return;
+        }
+
+        RunBackground(() => ExecuteNearbyRanksCommandAsync(session), "nearby ranks command");
+    }
+
     private void OnTopCommand(CCSPlayerController? player, CommandInfo commandInfo)
     {
         if (!TryPrepareLoadedPlayerCommand(player, out var session))
@@ -1123,6 +1162,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         Reply(player, commandInfo, $"Players: connected {sessions.ConnectedPlayers}, loaded {sessions.LoadedSessions}, loading {sessions.LoadingSessions}, sessions {sessions.TotalSessions}");
         Reply(player, commandInfo, $"Pending saves: {sessions.PendingSaveSessions} | Autosave: {(autosave.IsRunning ? "on" : "off")} | Menus: {activeMenus}");
         Reply(player, commandInfo, $"Top cache: {rankStatus.CachedLeaderboardCount} entries | TTL: {Config.TopCacheSeconds:n0}s | Last refresh: {FormatStatusTime(rankStatus.LastCacheRefreshUtc)}");
+        Reply(player, commandInfo, $"Nearby: {(_nearbyCommandNames.Count > 0 ? string.Join(", ", _nearbyCommandNames.Select(name => "css_" + name)) : "off")} | Range: {Config.NearbyRanks.Range}");
         Reply(player, commandInfo, $"cs2-tags: {(Config.Cs2Tags.Enabled ? _rankTagService?.StatusLine() ?? "off" : "off")}");
         Reply(player, commandInfo, $"Last autosave OK: {FormatStatusTime(autosave.LastSuccessUtc)} | Last error: {(string.IsNullOrWhiteSpace(autosave.LastError) ? "none" : autosave.LastError)}");
     }
@@ -1140,7 +1180,8 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
             return HookResult.Continue;
         }
 
-        switch (message.ToLowerInvariant())
+        var lowerMessage = message.ToLowerInvariant();
+        switch (lowerMessage)
         {
             case "rank":
                 OnRankCommand(player, commandInfo);
@@ -1163,6 +1204,12 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
                 OnResetRankCommand(player, commandInfo);
                 return HookResult.Handled;
             default:
+                if (_nearbyChatWords.Contains(lowerMessage))
+                {
+                    OnNearbyRanksCommand(player, commandInfo);
+                    return HookResult.Handled;
+                }
+
                 return HookResult.Continue;
         }
     }
@@ -1218,6 +1265,88 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
             }
 
             Logger.LogError(exception, "Failed to execute the rank command.");
+            QueueForSession(session, player => PrintLocalized(player, "rank.position.error"));
+        }
+    }
+
+    private async Task ExecuteNearbyRanksCommandAsync(PlayerSession session)
+    {
+        try
+        {
+            var saveSucceeded = await _rankService!.SaveSessionAsync(session, force: true, _shutdownToken);
+            if (!saveSucceeded)
+            {
+                QueueForSession(session, player => PrintLocalized(player, "rank.position.error"));
+                return;
+            }
+
+            if (!IsCompetitiveRankingEnabledForCurrentMap())
+            {
+                QueueForSession(session, player => PrintLocalized(player, "rank.disabled"));
+                return;
+            }
+
+            var result = await _rankService.GetNearbyRanksAsync(session.SteamId, Config.MinimumKillsRequired, Config.RankingMode, GetHiddenInactiveDays(), Config.NearbyRanks.Range, _shutdownToken);
+            var stats = _rankService.CaptureCurrentStats(session);
+
+            QueueForSession(session, player =>
+            {
+                if (!IsCompetitiveRankingEnabledForCurrentMap())
+                {
+                    PrintLocalized(player, "rank.disabled");
+                    return;
+                }
+
+                if (_rankTagService != null)
+                {
+                    _rankTagService.ReportPosition(session.SteamId, result.Position);
+                    _rankTagService.RequestApply();
+                }
+
+                if (result.Position <= 0)
+                {
+                    player.PrintToChat(T(player, "nearby.unranked", Math.Max(1, Config.MinimumKillsRequired - stats.Kills), stats.Kills, Config.MinimumKillsRequired));
+                    return;
+                }
+
+                if (result.Rows.Count == 0)
+                {
+                    PrintLocalized(player, "rank.position.error");
+                    return;
+                }
+
+                var kda = Config.RankingMode == RankingMode.Kda;
+                player.PrintToChat(T(player, "nearby.title", T(player, kda ? "top.mode.kda" : "top.mode.points")));
+                var callerRow = result.Rows.FirstOrDefault(row => row.IsCaller);
+                var callerIndex = callerRow == null ? -1 : IndexOfRow(result.Rows, callerRow);
+                for (var i = 0; i < result.Rows.Count; i++)
+                {
+                    var row = result.Rows[i];
+                    // Rows before the caller rank higher, rows after rank lower. The gap is how far
+                    // that player is from the caller, always shown as a positive number.
+                    var place = row.IsCaller ? "self" : (callerIndex >= 0 && i < callerIndex ? "above" : "below");
+                    var key = (kda ? "nearby.line.kda." : "nearby.line.points.") + place;
+                    if (kda)
+                    {
+                        var gap = callerRow == null ? 0.0 : Math.Abs(row.Entry.Kda - callerRow.Entry.Kda);
+                        player.PrintToChat(T(player, key, row.Position, ShortName(row.Entry.Name), row.Entry.Kda, gap));
+                    }
+                    else
+                    {
+                        var gap = callerRow == null ? 0 : Math.Abs((long)row.Entry.Points - callerRow.Entry.Points);
+                        player.PrintToChat(T(player, key, row.Position, ShortName(row.Entry.Name), row.Entry.Points, gap));
+                    }
+                }
+            });
+        }
+        catch (Exception exception)
+        {
+            if (IsExpectedShutdownException(exception))
+            {
+                return;
+            }
+
+            Logger.LogError(exception, "Failed to execute the nearby ranks command.");
             QueueForSession(session, player => PrintLocalized(player, "rank.position.error"));
         }
     }
@@ -1721,23 +1850,55 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         return _svLanCvar?.Read(_currentMapName) == true;
     }
 
+    private const string TopValueColor = "#4ade80";
+    private const string PlaytimeValueColor = "#c4b5fd";
+    private const string TeamkillValueColor = "#f87171";
+    private const string WeaponValueColor = "#fb923c";
+
+    // Colored leaderboard line: gold, silver and bronze for the podium, light blue below it,
+    // then the name (highlighted when selected) and the value in the color of its board.
+    private static IReadOnlyList<MenuTextSegment> RankLineSegments(int position, string name, string value, string valueColor)
+    {
+        var (label, color) = position switch
+        {
+            1 => ("\u2605 #1", "#fbbf24"),
+            2 => ("#2", "#e5e7eb"),
+            3 => ("#3", "#d97706"),
+            _ => ($"#{position}", "#7dd3fc")
+        };
+
+        return
+        [
+            new MenuTextSegment(label, color, Bold: position <= 3),
+            new MenuTextSegment(" " + name, "#f9fafb", Highlight: true),
+            new MenuTextSegment(" - ", "#6b7280"),
+            new MenuTextSegment(value, valueColor)
+        ];
+    }
+
+    private static string PlainText(IReadOnlyList<MenuTextSegment> segments)
+    {
+        return string.Concat(segments.Select(segment => segment.Text));
+    }
+
     private void OpenTopPlayersMenu(CCSPlayerController player, IReadOnlyList<TopEntry> entries)
     {
         var items = entries
             .Select((entry, index) =>
             {
                 var position = index + 1;
-                var key = index == 0 ? "top.line.first" : "top.line.rest";
-                var text = index == 0
-                    ? T(player, key, ShortName(entry.Name), entry.Points)
-                    : T(player, key, position, ShortName(entry.Name), entry.Points);
+                var value = Config.RankingMode == RankingMode.Kda
+                    ? T(player, "top.value.kda", entry.Kda)
+                    : T(player, "top.value.points", entry.Points);
+                var segments = RankLineSegments(position, ShortName(entry.Name), value, TopValueColor);
 
                 return new WasdMenuItem(
-                    text,
+                    PlainText(segments),
                     selectedPlayer =>
                     {
                         _wasdMenuService!.Push(selectedPlayer, CreateTopPlayerDetailPage(selectedPlayer, entry, position));
-                    });
+                    },
+                    segments: segments);
             })
             .ToList();
 
@@ -1755,17 +1916,16 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
             .Select((entry, index) =>
             {
                 var position = index + 1;
-                var key = index == 0 ? "toptk.line.first" : "toptk.line.rest";
-                var text = index == 0
-                    ? T(player, key, ShortName(entry.Name), entry.TeamkillPercentage, entry.Teamkills, entry.Kills)
-                    : T(player, key, position, ShortName(entry.Name), entry.TeamkillPercentage, entry.Teamkills, entry.Kills);
+                var value = T(player, "toptk.value", entry.TeamkillPercentage, entry.Teamkills, entry.Kills);
+                var segments = RankLineSegments(position, ShortName(entry.Name), value, TeamkillValueColor);
 
                 return new WasdMenuItem(
-                    text,
+                    PlainText(segments),
                     selectedPlayer =>
                     {
                         _wasdMenuService!.Push(selectedPlayer, CreateTopTkDetailPage(selectedPlayer, entry, position));
-                    });
+                    },
+                    segments: segments);
             })
             .ToList();
 
@@ -1784,17 +1944,15 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
             {
                 var position = index + 1;
                 var playtime = _playtimeService!.Format(player, entry.PlaytimeSeconds);
-                var key = index == 0 ? "toptime.line.first" : "toptime.line.rest";
-                var text = index == 0
-                    ? T(player, key, ShortName(entry.Name), playtime)
-                    : T(player, key, position, ShortName(entry.Name), playtime);
+                var segments = RankLineSegments(position, ShortName(entry.Name), playtime, PlaytimeValueColor);
 
                 return new WasdMenuItem(
-                    text,
+                    PlainText(segments),
                     selectedPlayer =>
                     {
                         _wasdMenuService!.Push(selectedPlayer, CreateTopPlaytimeDetailPage(selectedPlayer, entry, position));
-                    });
+                    },
+                    segments: segments);
             })
             .ToList();
 
@@ -1860,17 +2018,15 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
             .Select((entry, index) =>
             {
                 var position = index + 1;
-                var key = index == 0 ? "weapon.category.top.line.first" : "weapon.category.top.line.rest";
-                var text = index == 0
-                    ? T(player, key, ShortName(entry.Name), entry.Kills)
-                    : T(player, key, position, ShortName(entry.Name), entry.Kills);
+                var segments = RankLineSegments(position, ShortName(entry.Name), T(player, "weapon.top.value", entry.Kills), WeaponValueColor);
 
                 return new WasdMenuItem(
-                    text,
+                    PlainText(segments),
                     selectedPlayer =>
                     {
                         _wasdMenuService!.Push(selectedPlayer, CreateWeaponCategoryEntryDetailPage(selectedPlayer, category, entry, position));
-                    });
+                    },
+                    segments: segments);
             })
             .ToList();
 
@@ -1888,17 +2044,15 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
             .Select((entry, index) =>
             {
                 var position = index + 1;
-                var key = index == 0 ? "weapon.top.line.first" : "weapon.top.line.rest";
-                var text = index == 0
-                    ? T(player, key, ShortName(entry.Name), entry.Kills)
-                    : T(player, key, position, ShortName(entry.Name), entry.Kills);
+                var segments = RankLineSegments(position, ShortName(entry.Name), T(player, "weapon.top.value", entry.Kills), WeaponValueColor);
 
                 return new WasdMenuItem(
-                    text,
+                    PlainText(segments),
                     selectedPlayer =>
                     {
                         _wasdMenuService!.Push(selectedPlayer, CreateWeaponEntryDetailPage(selectedPlayer, weapon, entry, position));
-                    });
+                    },
+                    segments: segments);
             })
             .ToList();
 
@@ -2237,6 +2391,23 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         AddCommand("css_rrank", "Reset your rank stats.", OnResetRankCommand);
         AddCommand("css_rank_prunenow", "Run an inactive player prune immediately.", OnPruneNowCommand);
         AddCommand("css_rank_status", "Show Umbrella Ranked internal status.", OnRankStatusCommand);
+
+        // The same method group under several names is fine: CSSharp keys command
+        // definitions by name and callback. A plugin reload disposes this instance and the
+        // new one registers the current names.
+        _nearbyChatWords.Clear();
+        foreach (var name in Config.NearbyRanks.Commands)
+        {
+            AddCommand("css_" + name, "Show the players ranked around you.", OnNearbyRanksCommand);
+            _nearbyChatWords.Add(name);
+        }
+
+        _nearbyCommandNames = Config.NearbyRanks.Commands.ToList();
+        if (_nearbyCommandNames.Count == 0)
+        {
+            Logger.LogInformation("NearbyRanks.Commands is empty: the command is disabled.");
+        }
+
         // Distinct lambdas on purpose: CSSharp keys command listeners by delegate, and
         // two conversions of the same method group are equal, so the second
         // registration would overwrite the first and leave "say" hooked after unload.

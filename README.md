@@ -125,6 +125,13 @@ Replace the plugin folder contents with the new release (keep `data/` if you use
 > [!IMPORTANT]
 > Always replace `lang/` too. A server language without its own file (German, French, Turkish...) falls back to the English texts, but a key missing from every file shows its raw name in chat.
 
+**From 1.4.1 to 1.5.0**
+
+- Replace `lang/`: new `nearby.*` keys, and the leaderboard lines now use `top.value.points`, `top.value.kda`, `toptk.value` and `weapon.top.value` instead of the old `*.line.first` and `*.line.rest` keys. If you edited those texts, copy your changes to the new keys.
+- The leaderboard menus (`top`, `toptime`, `toptk`, `topweapons`) are now colored: gold, silver and bronze for the podium. With `RankingMode` `Kda`, `top` now shows each player's KDA instead of their points.
+- New optional `NearbyRanks` section. If you leave it alone the plugin registers `!points`; if another plugin on your server already uses `points`, rename it in `NearbyRanks.Commands` or set it to `[]`. See [Nearby ranks](#nearby-ranks-points-command).
+- No database or dependency changes.
+
 **From 1.4.0 to 1.4.1**
 
 - No database, `lang/` or dependency changes.
@@ -181,8 +188,9 @@ Each command works as `!cmd`, `/cmd` (the `css_` console command) and as a plain
 | `toptk` | Open the leaderboard of the highest teamkill ratio (teamkills / kills), from `MinimumKillsRequired` kills |
 | `topweapons` · `toparmas` | Open the per-weapon leaderboard menu |
 | `resetrank` · `rrank` | Reset your own stats, with a confirmation prompt |
+| `points` | Show the players ranked right above and below you, with points or KDA depending on `RankingMode`. The command name is set in `NearbyRanks.Commands` (see [Nearby ranks](#nearby-ranks-points-command)) |
 
-`rank`, `top`, `toptk`, `topweapons` and `resetrank` answer "competitive ranking is disabled" while ranking is paused (see [Troubleshooting](#troubleshooting-and-faq)); `toptime` always works.
+`rank`, `top`, `toptk`, `topweapons`, `resetrank` and `points` answer "competitive ranking is disabled" while ranking is paused (see [Troubleshooting](#troubleshooting-and-faq)); `toptime` always works.
 
 ### Admins
 
@@ -234,6 +242,42 @@ Start from [`samples/UmbrellaRanked.mysql.sample.json`](samples/UmbrellaRanked.m
 | `TopAnnouncementThreshold` | `5` | `0` to `500` (`0` disables) | Announce joining players ranked within this position |
 | `LeaderboardLimit` | `50` | `1` to `500` | Rows fetched for the leaderboards (values of `0` or less reset to `50`) |
 | `TopCacheSeconds` | `20.0` | `0` to `3600` (`0` disables caching) | Leaderboard cache lifetime |
+
+### Nearby ranks (points command)
+
+The `points` command shows you and the players ranked around you, in the same order and with the same positions as `top` and `rank`:
+
+```
+★ Players around you (Points)
+▲ #11 Alpha - 1520 pts (+30)
+► #12 Bravo - 1490 pts ◄
+▼ #13 Charlie - 1475 pts (-15)
+```
+
+Players above you are marked with `▲` and players below with `▼`. The number in brackets is how far each one is from you, in points or in KDA depending on `RankingMode`.
+
+The name of the command and the number of players shown are configurable:
+
+```json
+"NearbyRanks": {
+  "Commands": [ "points" ],
+  "Range": 1
+}
+```
+
+| Setting | Default | Limits | Description |
+| --- | --- | --- | --- |
+| `Commands` | `["points"]` | each name 1 to 32 characters from `a-z`, `0-9` and `_` | Names of the command, without `css_`. Each one works as `!name`, `/name`, `css_name` and as a plain chat word. `[]` turns the command off. A leading `!`, `/` or `css_` is removed and names are lower-cased, each with a warning in the log. Empty, invalid, duplicate and reserved names are ignored with a warning |
+| `Range` | `1` | `1` to `5` | Players shown above and below you. The list always has `2 * Range + 1` rows (fewer when there are not that many ranked players) and slides at the ends: the #1 sees the first `2 * Range + 1`, the last one sees the last `2 * Range + 1` |
+
+Notes:
+
+- The names of the other commands of this plugin and of CounterStrikeSharp (`rank`, `top`, `toptime`, `toptk`, `topweapons`, `toparmas`, `resetrank`, `rrank`, `rank_prunenow`, `rank_status`, `rank_enabled`, `plugins`, `admins_reload`, `groups_reload`, `admins_list`, `groups_list`, `overrides_list`, `overrides_reload`, `core_reload`, `lang`, `dump_leaks`, `dump_schema`, `tags_reload` and the digits `1` to `9`) are reserved.
+- If another plugin registers the same `css_` name, both plugins answer. Rename it here or set `Commands` to `[]`.
+- A chat message that is exactly one of these names runs the command and is not shown in chat, as with `rank` and `top`. Avoid common words such as `gg`.
+- Changing the setting needs a plugin reload (`css_plugins reload umbrellaranked`).
+- The cooldown, the minimum kills, `PruneMode` `Hide` and the "ranking disabled" rules are the same as for `rank`. A player below `MinimumKillsRequired` is told how many kills are missing.
+- In the very unlikely case of two players tied on every stat and the same name, `rank` gives both the same position while `points` and `top` number them one after the other (ties are broken by SteamID).
 
 ### Persistence and maintenance
 
@@ -439,6 +483,7 @@ Prune: Delete | Inactive days: 35
 Players: connected 12, loaded 12, loading 0, sessions 12
 Pending saves: 3 | Autosave: on | Menus: 1
 Top cache: 4 entries | TTL: 20s | Last refresh: 2026-08-27 01:14:02 UTC
+Nearby: css_points | Range: 1
 cs2-tags: off
 Last autosave OK: 2026-08-27 01:13:44 UTC | Last error: none
 ```
@@ -446,6 +491,7 @@ Last autosave OK: 2026-08-27 01:13:44 UTC | Last error: none
 - **Competitive: off**: check `Enabled`, `css_rank_enabled` and `Map blocked`.
 - **loaded** lower than **connected** for a long time: the backend is not answering or a player is not authorized yet; see `Last error` and the log.
 - **Last error** set while **Last autosave OK** is stale: writes are failing and stats are only in memory.
+- **Nearby**: the registered names of the `points` command (`off` when `NearbyRanks.Commands` is empty) and the range.
 - **cs2-tags**: `off` (integration disabled), `missing` (Umbrella Tags is not installed), `too old` (an old cs2-tags instead of Umbrella Tags), `waiting for cs2-tags` (installed but not loaded right now) or `bound, applied N, positions M, last refresh T` (working).
 
 The plugin logs to the normal CounterStrikeSharp logs in `addons/counterstrikesharp/logs/`.

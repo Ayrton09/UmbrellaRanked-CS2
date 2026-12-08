@@ -82,6 +82,9 @@ public sealed class UmbrellaRankedConfig : BasePluginConfig
     [JsonPropertyName("Cs2Tags")]
     public Cs2TagsSettings Cs2Tags { get; set; } = new();
 
+    [JsonPropertyName("NearbyRanks")]
+    public NearbyRanksSettings NearbyRanks { get; set; } = new();
+
     public sealed class MySqlConnectionSettings
     {
         [JsonPropertyName("Host")]
@@ -250,6 +253,128 @@ public sealed class UmbrellaRankedConfig : BasePluginConfig
             }
 
             return warnings;
+        }
+    }
+
+    public sealed class NearbyRanksSettings
+    {
+        public const int MinRange = 1;
+        public const int MaxRange = 5;
+        public const int MaxNameLength = 32;
+
+        // Commands the plugin or CounterStrikeSharp already owns (without the css_ prefix).
+        // Update this list when a command is added to the plugin: the harness compares it
+        // with the AddCommand calls in UmbrellaRankedPlugin.cs.
+        public static readonly IReadOnlySet<string> ReservedNames = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "rank", "top", "toptime", "toptk", "topweapons", "toparmas", "resetrank", "rrank",
+            "rank_prunenow", "rank_status", "rank_enabled",
+            "plugins", "admins_reload", "groups_reload", "tags_reload",
+            "admins_list", "groups_list", "overrides_list", "overrides_reload", "core_reload",
+            "dump_leaks", "dump_schema", "lang",
+            "1", "2", "3", "4", "5", "6", "7", "8", "9"
+        };
+
+        [JsonPropertyName("Commands")]
+        public List<string> Commands { get; set; } = ["points"];
+
+        [JsonPropertyName("Range")]
+        public int Range { get; set; } = 1;
+
+        // Fixes invalid values in place and returns the warnings to log. An empty list is
+        // valid and disables the command.
+        public static IReadOnlyList<string> Normalize(NearbyRanksSettings settings)
+        {
+            var warnings = new List<string>();
+
+            if (settings.Commands == null)
+            {
+                settings.Commands = ["points"];
+                warnings.Add("NearbyRanks.Commands is null. Using the default [\"points\"]. Use [] to disable the command.");
+            }
+            else
+            {
+                var input = settings.Commands;
+                var result = new List<string>();
+                foreach (var entry in input)
+                {
+                    var name = (entry ?? string.Empty).Trim().ToLowerInvariant();
+                    var original = entry ?? "null";
+
+                    if (name.Length > 0 && (name[0] == '!' || name[0] == '/'))
+                    {
+                        name = name[1..];
+                        warnings.Add($"NearbyRanks.Commands entry \"{original}\": the leading '!' or '/' was removed.");
+                    }
+
+                    if (name.StartsWith("css_", StringComparison.Ordinal))
+                    {
+                        name = name[4..];
+                        warnings.Add($"NearbyRanks.Commands entry \"{original}\": the css_ prefix was removed.");
+                    }
+
+                    if (name.Length == 0)
+                    {
+                        warnings.Add($"NearbyRanks.Commands entry \"{original}\" is empty and was ignored.");
+                        continue;
+                    }
+
+                    if (!IsValidName(name))
+                    {
+                        warnings.Add($"NearbyRanks.Commands entry \"{original}\" is invalid (use 1 to {MaxNameLength} characters from a-z, 0-9 and _) and was ignored.");
+                        continue;
+                    }
+
+                    if (ReservedNames.Contains(name))
+                    {
+                        warnings.Add($"NearbyRanks.Commands entry \"{original}\" is reserved (css_{name} already exists) and was ignored.");
+                        continue;
+                    }
+
+                    if (result.Contains(name, StringComparer.Ordinal))
+                    {
+                        warnings.Add($"NearbyRanks.Commands entry \"{original}\" is a duplicate and was ignored.");
+                        continue;
+                    }
+
+                    result.Add(name);
+                }
+
+                if (input.Count > 0 && result.Count == 0)
+                {
+                    warnings.Add("NearbyRanks.Commands has no valid command left: the command is disabled.");
+                }
+
+                settings.Commands = result;
+            }
+
+            if (settings.Range < MinRange || settings.Range > MaxRange)
+            {
+                var clamped = Math.Clamp(settings.Range, MinRange, MaxRange);
+                warnings.Add($"NearbyRanks.Range must be between {MinRange} and {MaxRange}. Clamping {settings.Range} to {clamped}.");
+                settings.Range = clamped;
+            }
+
+            return warnings;
+        }
+
+        private static bool IsValidName(string name)
+        {
+            if (name.Length == 0 || name.Length > MaxNameLength)
+            {
+                return false;
+            }
+
+            foreach (var c in name)
+            {
+                var ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+                if (!ok)
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
     }
 }

@@ -46,6 +46,10 @@
   "TopAnnouncementThreshold": 5,
   "LeaderboardLimit": 50,
   "TopCacheSeconds": 20.0,
+  "NearbyRanks": {
+    "Commands": [ "points" ],
+    "Range": 1
+  },
   "MySql": {
     "Host": "127.0.0.1",
     "Port": 3306,
