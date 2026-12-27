@@ -37,9 +37,13 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
     private const int MaximumAllowedSqliteBusyTimeoutSeconds = SqliteRankRepository.MaxBusyTimeoutSeconds;
     private const double LoadRetryScanIntervalMilliseconds = 1000.0;
     private const double MissingSteamIdWarningSeconds = 60.0;
+    // The MVP and the round result are paid around round_end, in no fixed order.
+    private const long RoundUpdateDelayMilliseconds = 1000;
     private const double MapEndFlushTimeoutSeconds = 10.0;
     private const double UnloadFlushTimeoutSeconds = 30.0;
     private const string TopPlayersMenuContext = "ranked.top.players";
+    private const string TopKdaMenuContext = "ranked.top.kda";
+    private const string TopAssistsMenuContext = "ranked.top.assists";
     private const string TopTimeMenuContext = "ranked.top.time";
     private const string TopTeamkillsMenuContext = "ranked.top.teamkills";
     private const string TopWeaponsMenuContext = "ranked.top.weapons";
@@ -82,6 +86,13 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
     // Objective rewards that can be farmed are paid once per round. Game thread only.
     private readonly HashSet<int> _rewardedHostagesThisRound = new();
     private readonly HashSet<int> _c4PickUpRewardedSlotsThisRound = new();
+    private readonly HashSet<int> _defuseStartRewardedSlotsThisRound = new();
+    private readonly FireDamageTracker _fireDamage = new();
+
+    // Pending round update: TickCount64 at which it runs, null when there is none.
+    private readonly RoundRankTracker _roundRankTracker = new();
+    private long? _roundUpdateDueTick;
+    private volatile bool _roundUpdateInFlight;
     private CachedBoolCvar? _teammatesAreEnemiesCvar;
     private CachedBoolCvar? _svLanCvar;
 
@@ -99,7 +110,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
     private IReadOnlyList<string> _nearbyCommandNames = [];
     private readonly HashSet<string> _nearbyChatWords = new(StringComparer.Ordinal);
 
-    public override string ModuleVersion => "1.5.2";
+    public override string ModuleVersion => "1.6.0";
     public override string ModuleAuthor => "Ayrton09";
     public override string ModuleDescription => string.Empty;
 
@@ -130,6 +141,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         {
             Logger.LogWarning("{Warning}", warning);
         }
+        config.RoundEnd ??= new UmbrellaRankedConfig.RoundEndSettings();
         config.DisabledRankMapPatterns = config.DisabledRankMapPatterns
             .Where(pattern => !string.IsNullOrWhiteSpace(pattern))
             .Select(pattern => pattern.Trim())
@@ -516,12 +528,36 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         return HookResult.Continue;
     }
 
+    // Only needed to tell a fire assist from any other on a teamkill.
+    [GameEventHandler]
+    public HookResult OnPlayerHurt(EventPlayerHurt @event, GameEventInfo info)
+    {
+        if (Config.IgnoreFireTeamKills &&
+            Config.Points.TeamKillAssistPenalty > 0 &&
+            @event.Userid is { IsValid: true } victim &&
+            @event.Attacker is { IsValid: true } attacker)
+        {
+            _fireDamage.Record(victim.Slot, attacker.Slot, @event.Weapon);
+        }
+
+        return HookResult.Continue;
+    }
+
     [GameEventHandler]
     public HookResult OnPlayerDeath(EventPlayerDeath @event, GameEventInfo info)
     {
         if (IsRealPlayer(@event.Userid))
         {
             _wasdMenuService?.Close(@event.Userid!);
+        }
+
+        // Read before the damage of this life is forgotten, whatever happens below.
+        var assistWasOnlyFire = false;
+        if (@event.Userid is { IsValid: true } deadPlayer)
+        {
+            assistWasOnlyFire = @event.Assister is { IsValid: true } fireAssister &&
+                _fireDamage.HurtOnlyWithFire(deadPlayer.Slot, fireAssister.Slot);
+            _fireDamage.ClearVictim(deadPlayer.Slot);
         }
 
         if (!TryGetCompetitiveRankService(out var rankService))
@@ -541,9 +577,25 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
             !isSuicide &&
             IsSameTeam(attacker!, victim);
 
-        if (isTeamKill)
+        if (isTeamKill && Config.IgnoreFireTeamKills && FireDamageTracker.IsFire(@event.Weapon))
+        {
+            // The teammate chose to cross the fire: nobody is penalized and it is not a
+            // teamkill. The death itself is still recorded below, as in any teamkill.
+        }
+        else if (isTeamKill)
         {
             rankService.TryRecordTeamKill(attacker!, Config.Points.TeamKillPenalty);
+
+            // Only a teammate of the victim: an enemy who had hurt them did nothing wrong.
+            if (Config.Points.TeamKillAssistPenalty > 0 &&
+                !(Config.IgnoreFireTeamKills && assistWasOnlyFire) &&
+                IsRealPlayer(assister) &&
+                !IsSamePlayer(assister, attacker) &&
+                !IsSamePlayer(assister, victim) &&
+                IsSameTeam(assister!, victim!))
+            {
+                rankService.TryRecordPoints(assister!, -Config.Points.TeamKillAssistPenalty);
+            }
         }
         else if (IsRealPlayer(attacker) && !isSuicide)
         {
@@ -588,6 +640,22 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         if (TryGetCompetitiveRankService(out var rankService) && IsRealPlayer(@event.Userid))
         {
             rankService.TryRecordPoints(@event.Userid!, Config.Points.BombPlant);
+        }
+
+        return HookResult.Continue;
+    }
+
+    [GameEventHandler]
+    public HookResult OnBombBeginDefuse(EventBombBegindefuse @event, GameEventInfo info)
+    {
+        // Once per player and round, so tapping the bomb again pays nothing more.
+        var player = @event.Userid;
+        if (Config.Points.BombDefuseStart > 0 &&
+            TryGetCompetitiveRankService(out var rankService) &&
+            IsRealPlayer(player) &&
+            _defuseStartRewardedSlotsThisRound.Add(player!.Slot))
+        {
+            rankService.TryRecordPoints(player, Config.Points.BombDefuseStart);
         }
 
         return HookResult.Continue;
@@ -731,6 +799,10 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         if (TryGetCompetitiveRankService(out var rankService))
         {
             RecordRoundResults(@event.Winner, rankService);
+            if (Config.RoundEnd.IsActive)
+            {
+                _roundUpdateDueTick = Environment.TickCount64 + RoundUpdateDelayMilliseconds;
+            }
         }
 
         return HookResult.Continue;
@@ -770,6 +842,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
     {
         _rankTagService?.Forget(playerSlot);
         _pendingIdentitySlots.Remove(playerSlot);
+        _fireDamage.ClearPlayer(playerSlot);
 
         if (_sessionService == null)
         {
@@ -788,6 +861,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         if (session != null)
         {
             _commandCooldownService?.Clear(session.SteamId);
+            _roundRankTracker.Forget(session.SteamId);
 
             if (!session.IsResetInProgress)
             {
@@ -867,6 +941,8 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
     {
         _rewardedHostagesThisRound.Clear();
         _c4PickUpRewardedSlotsThisRound.Clear();
+        _defuseStartRewardedSlotsThisRound.Clear();
+        _fireDamage.Clear();
         _roundParticipation.ClearRound();
     }
 
@@ -921,7 +997,111 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         _wasdMenuService?.OnTick();
         LoadConnectedPlayersWhenGlobalsAreReady();
         RetryPendingLoads();
+        RunDueRoundUpdate();
         _rankTagService?.OnTick();
+    }
+
+    private void RunDueRoundUpdate()
+    {
+        // A slow database never stacks updates: the next one waits for the one running.
+        if (_roundUpdateDueTick is not { } dueTick ||
+            _roundUpdateInFlight ||
+            _isUnloading ||
+            Environment.TickCount64 < dueTick)
+        {
+            return;
+        }
+
+        _roundUpdateDueTick = null;
+        if (_sessionService == null || !IsCompetitiveRankingEnabledForCurrentMap())
+        {
+            return;
+        }
+
+        var steamIds = _sessionService.GetConnectedSteamIds();
+        _roundUpdateInFlight = true;
+        RunBackground(() => ExecuteRoundUpdateAsync(steamIds), "round update");
+    }
+
+    private async Task ExecuteRoundUpdateAsync(IReadOnlyCollection<string> steamIds)
+    {
+        try
+        {
+            var saved = await _autosaveService!.FlushAsync(force: true, includeDisconnected: true, _shutdownToken);
+            _rankService!.InvalidateLeaderboardCache();
+            _rankTagService?.RequestRefresh();
+
+            // With some stats missing from the database the positions would be wrong.
+            if (!saved)
+            {
+                return;
+            }
+
+            var hiddenDays = GetHiddenInactiveDays();
+            var positions = Config.RoundEnd.NotifyRankChange
+                ? await _rankService.GetRankPositionsAsync(steamIds, Config.MinimumKillsRequired, Config.RankingMode, hiddenDays, _shutdownToken)
+                : null;
+            var leader = Config.RoundEnd.AnnounceNewTop1
+                ? await _rankService.GetLeaderSteamIdAsync(Config.MinimumKillsRequired, Config.RankingMode, hiddenDays, _shutdownToken)
+                : null;
+
+            EnqueueMainThreadAction(() => AnnounceRoundChanges(positions, leader));
+        }
+        finally
+        {
+            _roundUpdateInFlight = false;
+        }
+    }
+
+    private void AnnounceRoundChanges(IReadOnlyDictionary<string, int>? positions, string? leader)
+    {
+        if (_sessionService == null)
+        {
+            return;
+        }
+
+        // A leader who is not here did not just take the lead in this server (a reset or a
+        // prune moved them up), so only a connected one is announced.
+        string? announcedLeader = null;
+        if (_roundRankTracker.UpdateLeader(leader) &&
+            _sessionService.TryGetSessionBySteamId(leader!, out var leaderSession) &&
+            _sessionService.TryGetConnectedPlayer(leaderSession, out _))
+        {
+            announcedLeader = leader;
+            BroadcastLocalized("announce.new_top1", leaderSession.LastKnownName);
+            PlayTop1Sound();
+        }
+
+        if (positions == null)
+        {
+            return;
+        }
+
+        var connected = positions
+            .Where(entry => _sessionService.TryGetSessionBySteamId(entry.Key, out var session) && session.IsConnected)
+            .ToList();
+        foreach (var change in _roundRankTracker.Update(connected))
+        {
+            if (string.Equals(change.SteamId, announcedLeader, StringComparison.Ordinal) ||
+                !_sessionService.TryGetSessionBySteamId(change.SteamId, out var session) ||
+                !_sessionService.TryGetConnectedPlayer(session, out var player))
+            {
+                continue;
+            }
+
+            if (change.Previous <= 0)
+            {
+                PrintLocalized(player, "rank.change.entered", change.Current);
+            }
+            else if (change.Current < change.Previous)
+            {
+                PrintLocalized(player, "rank.change.up", change.Current, change.Previous - change.Current);
+            }
+            else
+            {
+                PrintLocalized(player, "rank.change.down", change.Current, change.Current - change.Previous);
+            }
+        }
     }
 
     private void OnClientAuthorized(int playerSlot, SteamID steamId)
@@ -1007,7 +1187,39 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
             return;
         }
 
-        RunBackground(() => ExecuteTopCommandAsync(session), "top command");
+        RunBackground(() => ExecuteTopCommandAsync(session, Config.RankingMode, "top.title", TopPlayersMenuContext), "top command");
+    }
+
+    private void OnTopKdaCommand(CCSPlayerController? player, CommandInfo commandInfo)
+    {
+        if (!TryPrepareLoadedPlayerCommand(player, out var session))
+        {
+            return;
+        }
+
+        if (!IsCompetitiveRankingEnabledForCurrentMap())
+        {
+            PrintLocalized(player!, "rank.disabled");
+            return;
+        }
+
+        RunBackground(() => ExecuteTopCommandAsync(session, RankingMode.Kda, "topkda.title", TopKdaMenuContext), "topkda command");
+    }
+
+    private void OnTopAssistCommand(CCSPlayerController? player, CommandInfo commandInfo)
+    {
+        if (!TryPrepareLoadedPlayerCommand(player, out var session))
+        {
+            return;
+        }
+
+        if (!IsCompetitiveRankingEnabledForCurrentMap())
+        {
+            PrintLocalized(player!, "rank.disabled");
+            return;
+        }
+
+        RunBackground(() => ExecuteTopAssistCommandAsync(session), "topassist command");
     }
 
     private void OnTopTkCommand(CCSPlayerController? player, CommandInfo commandInfo)
@@ -1153,6 +1365,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         Reply(player, commandInfo, $"Pending saves: {sessions.PendingSaveSessions} | Autosave: {(autosave.IsRunning ? "on" : "off")} | Menus: {activeMenus}");
         Reply(player, commandInfo, $"Top cache: {rankStatus.CachedLeaderboardCount} entries | TTL: {Config.TopCacheSeconds:n0}s | Last refresh: {FormatStatusTime(rankStatus.LastCacheRefreshUtc)}");
         Reply(player, commandInfo, $"Nearby: {(_nearbyCommandNames.Count > 0 ? string.Join(", ", _nearbyCommandNames.Select(name => "css_" + name)) : "off")} | Range: {Config.NearbyRanks.Range}");
+        Reply(player, commandInfo, $"Round end: update {(Config.RoundEnd.IsActive ? "on" : "off")} | Rank change messages: {(Config.RoundEnd.NotifyRankChange ? "on" : "off")} | New top 1: {(Config.RoundEnd.AnnounceNewTop1 ? "on" : "off")}");
         Reply(player, commandInfo, $"cs2-tags: {(Config.Cs2Tags.Enabled ? _rankTagService?.StatusLine() ?? "off" : "off")}");
         Reply(player, commandInfo, $"Last autosave OK: {FormatStatusTime(autosave.LastSuccessUtc)} | Last error: {(string.IsNullOrWhiteSpace(autosave.LastError) ? "none" : autosave.LastError)}");
     }
@@ -1178,6 +1391,12 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
                 return HookResult.Handled;
             case "top":
                 OnTopCommand(player, commandInfo);
+                return HookResult.Handled;
+            case "topkda":
+                OnTopKdaCommand(player, commandInfo);
+                return HookResult.Handled;
+            case "topassist":
+                OnTopAssistCommand(player, commandInfo);
                 return HookResult.Handled;
             case "toparmas":
             case "topweapons":
@@ -1341,7 +1560,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         }
     }
 
-    private async Task ExecuteTopCommandAsync(PlayerSession session)
+    private async Task ExecuteTopCommandAsync(PlayerSession session, RankingMode mode, string titleKey, string menuContext)
     {
         try
         {
@@ -1354,7 +1573,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
             var entries = await _rankService!.GetTopPlayersCachedAsync(
                 Config.MinimumKillsRequired,
                 Config.LeaderboardLimit,
-                Config.RankingMode,
+                mode,
                 GetHiddenInactiveDays(),
                 GetTopCacheTtl(),
                 _shutdownToken);
@@ -1364,7 +1583,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
                 return;
             }
 
-            QueueForSession(session, player => OpenTopPlayersMenu(player, entries));
+            QueueForSession(session, player => OpenTopPlayersMenu(player, entries, mode, titleKey, menuContext));
         }
         catch (Exception exception)
         {
@@ -1374,6 +1593,30 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
             }
 
             Logger.LogError(exception, "Failed to load top players.");
+            QueueForSession(session, player => PrintLocalized(player, "top.load_error"));
+        }
+    }
+
+    private async Task ExecuteTopAssistCommandAsync(PlayerSession session)
+    {
+        try
+        {
+            var entries = await _rankService!.GetTopAssistsCachedAsync(Config.LeaderboardLimit, GetHiddenInactiveDays(), GetTopCacheTtl(), _shutdownToken);
+            if (!IsCompetitiveRankingEnabledForCurrentMap())
+            {
+                return;
+            }
+
+            QueueForSession(session, player => OpenTopAssistMenu(player, entries));
+        }
+        catch (Exception exception)
+        {
+            if (IsExpectedShutdownException(exception))
+            {
+                return;
+            }
+
+            Logger.LogError(exception, "Failed to load the assist top list.");
             QueueForSession(session, player => PrintLocalized(player, "top.load_error"));
         }
     }
@@ -1841,6 +2084,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
     }
 
     private const string TopValueColor = "#4ade80";
+    private const string AssistValueColor = "#67e8f9";
     private const string PlaytimeValueColor = "#c4b5fd";
     private const string TeamkillValueColor = "#f87171";
     private const string WeaponValueColor = "#fb923c";
@@ -1871,13 +2115,13 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         return string.Concat(segments.Select(segment => segment.Text));
     }
 
-    private void OpenTopPlayersMenu(CCSPlayerController player, IReadOnlyList<TopEntry> entries)
+    private void OpenTopPlayersMenu(CCSPlayerController player, IReadOnlyList<TopEntry> entries, RankingMode mode, string titleKey, string menuContext)
     {
         var items = entries
             .Select((entry, index) =>
             {
                 var position = index + 1;
-                var value = Config.RankingMode == RankingMode.Kda
+                var value = mode == RankingMode.Kda
                     ? T(player, "top.value.kda", entry.Kda)
                     : T(player, "top.value.points", entry.Points);
                 var segments = RankLineSegments(position, ShortName(entry.Name), value, TopValueColor);
@@ -1886,18 +2130,44 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
                     PlainText(segments),
                     selectedPlayer =>
                     {
-                        _wasdMenuService!.Push(selectedPlayer, CreateTopPlayerDetailPage(selectedPlayer, entry, position));
+                        _wasdMenuService!.Push(selectedPlayer, CreateTopPlayerDetailPage(selectedPlayer, entry, position, titleKey, menuContext));
                     },
                     segments: segments);
             })
             .ToList();
 
         _wasdMenuService!.Open(player, new WasdMenuPage(
-            T(player, "top.title"),
+            T(player, titleKey),
             items,
-            $"{T(player, "top.subtitle", T(player, Config.RankingMode == RankingMode.Kda ? "top.mode.kda" : "top.mode.points"), Config.MinimumKillsRequired)}",
+            $"{T(player, "top.subtitle", T(player, mode == RankingMode.Kda ? "top.mode.kda" : "top.mode.points"), Config.MinimumKillsRequired)}",
             T(player, "top.empty"),
-            TopPlayersMenuContext));
+            menuContext));
+    }
+
+    private void OpenTopAssistMenu(CCSPlayerController player, IReadOnlyList<TopEntry> entries)
+    {
+        var items = entries
+            .Select((entry, index) =>
+            {
+                var position = index + 1;
+                var segments = RankLineSegments(position, ShortName(entry.Name), T(player, "topassist.value", entry.Assists), AssistValueColor);
+
+                return new WasdMenuItem(
+                    PlainText(segments),
+                    selectedPlayer =>
+                    {
+                        _wasdMenuService!.Push(selectedPlayer, CreateTopPlayerDetailPage(selectedPlayer, entry, position, "topassist.title", TopAssistsMenuContext));
+                    },
+                    segments: segments);
+            })
+            .ToList();
+
+        _wasdMenuService!.Open(player, new WasdMenuPage(
+            T(player, "topassist.title"),
+            items,
+            null,
+            T(player, "topassist.empty"),
+            TopAssistsMenuContext));
     }
 
     private void OpenTopTkMenu(CCSPlayerController player, IReadOnlyList<TeamkillTopEntry> entries)
@@ -2085,7 +2355,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
             contextTag: ResetRankMenuContext));
     }
 
-    private WasdMenuPage CreateTopPlayerDetailPage(CCSPlayerController player, TopEntry entry, int position)
+    private WasdMenuPage CreateTopPlayerDetailPage(CCSPlayerController player, TopEntry entry, int position, string titleKey, string menuContext)
     {
         var playtime = _playtimeService!.Format(player, entry.PlaytimeSeconds);
         return new WasdMenuPage(
@@ -2099,8 +2369,8 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
                 InfoLine(T(player, "detail.kda", entry.Kda)),
                 InfoLine(T(player, "detail.playtime", playtime))
             },
-            T(player, "top.title"),
-            contextTag: TopPlayersMenuContext);
+            T(player, titleKey),
+            contextTag: menuContext);
     }
 
     private WasdMenuPage CreateTopTkDetailPage(CCSPlayerController player, TeamkillTopEntry entry, int position)
@@ -2373,6 +2643,8 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
     {
         AddCommand("css_rank", "Show your rank stats.", OnRankCommand);
         AddCommand("css_top", "Show the top ranked players.", OnTopCommand);
+        AddCommand("css_topkda", "Show the players with the highest KDA.", OnTopKdaCommand);
+        AddCommand("css_topassist", "Show the players with the most assists.", OnTopAssistCommand);
         AddCommand("css_toptime", "Show the top playtime leaderboard.", OnTopTimeCommand);
         AddCommand("css_toptk", "Show the players with the highest teamkill ratio.", OnTopTkCommand);
         AddCommand("css_topweapons", "Open the weapon leaderboard menu.", OnTopWeaponsCommand);
@@ -2470,6 +2742,8 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
     private void CloseCompetitiveRankMenus()
     {
         _wasdMenuService?.CloseByContext(TopPlayersMenuContext);
+        _wasdMenuService?.CloseByContext(TopKdaMenuContext);
+        _wasdMenuService?.CloseByContext(TopAssistsMenuContext);
         _wasdMenuService?.CloseByContext(TopTeamkillsMenuContext);
         _wasdMenuService?.CloseByContext(TopWeaponsMenuContext);
         _wasdMenuService?.CloseByContext(ResetRankMenuContext);
@@ -2844,8 +3118,10 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         points.DeathPenalty = ClampPointValue(points.DeathPenalty, nameof(points.DeathPenalty));
         points.SuicidePenalty = ClampPointValue(points.SuicidePenalty, nameof(points.SuicidePenalty));
         points.TeamKillPenalty = ClampPointValue(points.TeamKillPenalty, nameof(points.TeamKillPenalty));
+        points.TeamKillAssistPenalty = ClampPointValue(points.TeamKillAssistPenalty, nameof(points.TeamKillAssistPenalty));
         points.Mvp = ClampPointValue(points.Mvp, nameof(points.Mvp));
         points.BombPlant = ClampPointValue(points.BombPlant, nameof(points.BombPlant));
+        points.BombDefuseStart = ClampPointValue(points.BombDefuseStart, nameof(points.BombDefuseStart));
         points.BombDefuse = ClampPointValue(points.BombDefuse, nameof(points.BombDefuse));
         points.BombExplode = ClampPointValue(points.BombExplode, nameof(points.BombExplode));
         points.HostageRescue = ClampPointValue(points.HostageRescue, nameof(points.HostageRescue));

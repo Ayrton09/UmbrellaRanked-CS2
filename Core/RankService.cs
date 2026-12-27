@@ -331,6 +331,21 @@ public sealed class RankService
             cancellationToken);
     }
 
+    public Task<IReadOnlyList<TopEntry>> GetTopAssistsCachedAsync(int limit, int hideInactiveDays, TimeSpan cacheTtl, CancellationToken cancellationToken)
+    {
+        return GetCachedAsync(
+            $"top:assists:{limit}:{hideInactiveDays}",
+            cacheTtl,
+            () => _repository.GetTopAssistsAsync(limit, hideInactiveDays, cancellationToken),
+            cancellationToken);
+    }
+
+    public async Task<string?> GetLeaderSteamIdAsync(int minimumKills, RankingMode rankingMode, int hideInactiveDays, CancellationToken cancellationToken)
+    {
+        var steamIds = await _repository.GetTopSteamIdsAsync(minimumKills, 1, rankingMode, hideInactiveDays, string.Empty, cancellationToken);
+        return steamIds.Count > 0 ? steamIds[0] : null;
+    }
+
     public Task<IReadOnlyList<PlaytimeTopEntry>> GetTopPlaytimeAsync(int limit, int hideInactiveDays, CancellationToken cancellationToken)
     {
         return _repository.GetTopPlaytimeAsync(limit, hideInactiveDays, cancellationToken);

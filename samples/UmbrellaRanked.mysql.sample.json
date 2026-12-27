@@ -14,6 +14,7 @@
   ],
   "RankingMode": "Points",
   "BotKillPoints": true,
+  "IgnoreFireTeamKills": false,
   "Points": {
     "Kill": 2,
     "HeadshotBonus": 1,
@@ -23,8 +24,10 @@
     "DeathPenalty": 2,
     "SuicidePenalty": 3,
     "TeamKillPenalty": 5,
+    "TeamKillAssistPenalty": 0,
     "Mvp": 1,
     "BombPlant": 2,
+    "BombDefuseStart": 0,
     "BombDefuse": 3,
     "BombExplode": 3,
     "HostageRescue": 3,
@@ -49,6 +52,11 @@
   "NearbyRanks": {
     "Commands": [ "points" ],
     "Range": 1
+  },
+  "RoundEnd": {
+    "UpdateRanks": false,
+    "NotifyRankChange": false,
+    "AnnounceNewTop1": false
   },
   "MySql": {
     "Host": "127.0.0.1",

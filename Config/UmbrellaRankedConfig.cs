@@ -34,6 +34,10 @@ public sealed class UmbrellaRankedConfig : BasePluginConfig
     [JsonPropertyName("BotKillPoints")]
     public bool BotKillPoints { get; set; } = true;
 
+    // Teammates who die in a molotov or incendiary fire are not teamkills when true.
+    [JsonPropertyName("IgnoreFireTeamKills")]
+    public bool IgnoreFireTeamKills { get; set; }
+
     [JsonPropertyName("Points")]
     public PointsSettings Points { get; set; } = new();
 
@@ -84,6 +88,9 @@ public sealed class UmbrellaRankedConfig : BasePluginConfig
 
     [JsonPropertyName("NearbyRanks")]
     public NearbyRanksSettings NearbyRanks { get; set; } = new();
+
+    [JsonPropertyName("RoundEnd")]
+    public RoundEndSettings RoundEnd { get; set; } = new();
 
     public sealed class MySqlConnectionSettings
     {
@@ -153,11 +160,17 @@ public sealed class UmbrellaRankedConfig : BasePluginConfig
         [JsonPropertyName("TeamKillPenalty")]
         public int TeamKillPenalty { get; set; } = 5;
 
+        [JsonPropertyName("TeamKillAssistPenalty")]
+        public int TeamKillAssistPenalty { get; set; }
+
         [JsonPropertyName("Mvp")]
         public int Mvp { get; set; } = 1;
 
         [JsonPropertyName("BombPlant")]
         public int BombPlant { get; set; } = 2;
+
+        [JsonPropertyName("BombDefuseStart")]
+        public int BombDefuseStart { get; set; }
 
         [JsonPropertyName("BombDefuse")]
         public int BombDefuse { get; set; } = 3;
@@ -256,6 +269,22 @@ public sealed class UmbrellaRankedConfig : BasePluginConfig
         }
     }
 
+    public sealed class RoundEndSettings
+    {
+        [JsonPropertyName("UpdateRanks")]
+        public bool UpdateRanks { get; set; }
+
+        [JsonPropertyName("NotifyRankChange")]
+        public bool NotifyRankChange { get; set; }
+
+        [JsonPropertyName("AnnounceNewTop1")]
+        public bool AnnounceNewTop1 { get; set; }
+
+        // The messages compare saved positions, so either of them needs the update too.
+        [JsonIgnore]
+        public bool IsActive => UpdateRanks || NotifyRankChange || AnnounceNewTop1;
+    }
+
     public sealed class NearbyRanksSettings
     {
         public const int MinRange = 1;
@@ -267,7 +296,7 @@ public sealed class UmbrellaRankedConfig : BasePluginConfig
         // with the AddCommand calls in UmbrellaRankedPlugin.cs.
         public static readonly IReadOnlySet<string> ReservedNames = new HashSet<string>(StringComparer.Ordinal)
         {
-            "rank", "top", "toptime", "toptk", "topweapons", "toparmas", "resetrank", "rrank",
+            "rank", "top", "topkda", "topassist", "toptime", "toptk", "topweapons", "toparmas", "resetrank", "rrank",
             "rank_prunenow", "rank_status", "rank_enabled",
             "plugins", "admins_reload", "groups_reload", "tags_reload",
             "admins_list", "groups_list", "overrides_list", "overrides_reload", "core_reload",

@@ -125,6 +125,15 @@ Replace the plugin folder contents with the new release (keep `data/` if you use
 > [!IMPORTANT]
 > Always replace `lang/` too. A server language without its own file (German, French, Turkish...) falls back to the English texts, but a key missing from every file shows its raw name in chat.
 
+**From 1.5.2 to 1.6.0**
+
+- Replace `lang/`: new `rank.change.*`, `announce.new_top1`, `topkda.*` and `topassist.*` keys.
+- New `topkda` and `topassist` commands.
+- New optional `RoundEnd` section, all off by default: refresh the ranks when a round ends, tell players when their position changes and announce a new #1. See [Round end](#round-end).
+- New `TeamKillAssistPenalty` and `BombDefuseStart` point settings, both `0` (off) by default. See [Points](#points).
+- New `IgnoreFireTeamKills` setting, off by default, to stop penalizing players whose teammates die in their fire.
+- No database or dependency changes.
+
 **From 1.5.1 to 1.5.2**
 
 - `PruneInactiveDays` now accepts any value from `1` day in both `PruneMode` `Delete` and `Hide`. The default is still `35`. With `Delete`, players unseen for that many days are deleted for good, so pick the value with care.
@@ -195,12 +204,14 @@ Each command works as `!cmd`, `/cmd` (the `css_` console command) and as a plain
 | `rank` | Show your position, points, K/D/A, KDA, playtime, headshot percentage, MVPs, teamkills and teamkill percentage |
 | `top` | Open the points or KDA leaderboard |
 | `toptime` | Open the playtime leaderboard |
+| `topkda` | Open the leaderboard of the highest KDA, from `MinimumKillsRequired` kills. Same list as `top` when `RankingMode` is `Kda` |
+| `topassist` | Open the leaderboard of the most assists |
 | `toptk` | Open the leaderboard of the highest teamkill ratio (teamkills / kills), from `MinimumKillsRequired` kills |
 | `topweapons` · `toparmas` | Open the per-weapon leaderboard menu |
 | `resetrank` · `rrank` | Reset your own stats, with a confirmation prompt |
 | `points` | Show the players ranked right above and below you, with points or KDA depending on `RankingMode`. The command name is set in `NearbyRanks.Commands` (see [Nearby ranks](#nearby-ranks-points-command)) |
 
-`rank`, `top`, `toptk`, `topweapons`, `resetrank` and `points` answer "competitive ranking is disabled" while ranking is paused (see [Troubleshooting](#troubleshooting-and-faq)); `toptime` always works.
+`rank`, `top`, `topkda`, `topassist`, `toptk`, `topweapons`, `resetrank` and `points` answer "competitive ranking is disabled" while ranking is paused (see [Troubleshooting](#troubleshooting-and-faq)); `toptime` always works.
 
 ### Admins
 
@@ -243,6 +254,7 @@ Start from [`samples/UmbrellaRanked.mysql.sample.json`](samples/UmbrellaRanked.m
 | `DatabaseMode` | `MySql` | `MySql` or `Sqlite` | Storage backend |
 | `RankingMode` | `Points` | `Points` or `Kda` | How the leaderboards are ordered. An unknown value logs a warning and falls back to `Points` |
 | `BotKillPoints` | `true` | | `false` makes kills and assists on bots worth no points. They still count in the kill, headshot, weapon and assist stats. What a human loses when a bot kills them does not change |
+| `IgnoreFireTeamKills` | `false` | | With `true`, a teammate who dies in a molotov or incendiary fire is not a teamkill: no `TeamKillPenalty`, no `TeamKillAssistPenalty` and nothing in `toptk`. The victim's death still counts |
 | `MinimumKillsRequired` | `100` | at least `100` | Kills needed to appear in ranked lists and to get a position |
 | `MinimumPlayersForStats` | `4` | at least `1` | Real players connected before competitive stats count |
 | `DisabledRankMapPatterns` | surf / mg / bhop / jb / dr / deathrun | `*` wildcard | Map patterns where competitive ranking pauses. Matched against the full map name and its last path segment, case-insensitive |
@@ -282,12 +294,33 @@ The name of the command and the number of players shown are configurable:
 
 Notes:
 
-- The names of the other commands of this plugin and of CounterStrikeSharp (`rank`, `top`, `toptime`, `toptk`, `topweapons`, `toparmas`, `resetrank`, `rrank`, `rank_prunenow`, `rank_status`, `rank_enabled`, `plugins`, `admins_reload`, `groups_reload`, `admins_list`, `groups_list`, `overrides_list`, `overrides_reload`, `core_reload`, `lang`, `dump_leaks`, `dump_schema`, `tags_reload` and the digits `1` to `9`) are reserved.
+- The names of the other commands of this plugin and of CounterStrikeSharp (`rank`, `top`, `topkda`, `topassist`, `toptime`, `toptk`, `topweapons`, `toparmas`, `resetrank`, `rrank`, `rank_prunenow`, `rank_status`, `rank_enabled`, `plugins`, `admins_reload`, `groups_reload`, `admins_list`, `groups_list`, `overrides_list`, `overrides_reload`, `core_reload`, `lang`, `dump_leaks`, `dump_schema`, `tags_reload` and the digits `1` to `9`) are reserved.
 - If another plugin registers the same `css_` name, both plugins answer. Rename it here or set `Commands` to `[]`.
 - A chat message that is exactly one of these names runs the command and is not shown in chat, as with `rank` and `top`. Avoid common words such as `gg`.
 - Changing the setting needs a plugin reload (`css_plugins reload umbrellaranked`).
 - The cooldown, the minimum kills, `PruneMode` `Hide` and the "ranking disabled" rules are the same as for `rank`. A player below `MinimumKillsRequired` is told how many kills are missing.
 - In the very unlikely case of two players tied on every stat and the same name, `rank` gives both the same position while `points` and `top` number them one after the other (ties are broken by SteamID).
+
+### Round end
+
+```json
+"RoundEnd": {
+  "UpdateRanks": false,
+  "NotifyRankChange": false,
+  "AnnounceNewTop1": false
+}
+```
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `UpdateRanks` | `false` | Save every player and refresh the leaderboards about a second after each round ends, instead of waiting for `AutosaveIntervalSeconds` and `TopCacheSeconds` |
+| `NotifyRankChange` | `false` | Tell a player, in private, when their position changed since the previous round |
+| `AnnounceNewTop1` | `false` | Tell everybody when a connected player takes the #1 spot, and play the [Top #1 sound](#top-1-sound) |
+
+- `NotifyRankChange` and `AnnounceNewTop1` need the saved positions, so turning on either of them also turns on the update.
+- Only rounds that count for the ranking trigger it: not during warmup, with fewer than `MinimumPlayersForStats` players, or while ranking is paused.
+- The first round after a player joins (or after the plugin loads) only records the positions, so messages start on the next one.
+- The periodic autosave keeps running as usual.
 
 ### Persistence and maintenance
 
@@ -295,7 +328,7 @@ Notes:
 | --- | --- | --- | --- |
 | `AutosaveIntervalSeconds` | `120.0` | `0` or at least `10` | Periodic save interval. `0` disables the periodic save (disconnect, map end and unload still save) |
 | `PruneInactiveDays` | `35` | `0` or `1` to `3650` | Delete or hide (see `PruneMode`) players unseen for this many days. `0` disables both. With `Delete` the players are gone for good, so a short window also deletes regulars who skip a few days |
-| `PruneMode` | `Delete` | `Delete` or `Hide` | `Delete` removes inactive players from the database. `Hide` keeps them and only leaves them out of `top`, `toptime`, `topweapons`, `toptk`, the join announcement and the position in `rank` |
+| `PruneMode` | `Delete` | `Delete` or `Hide` | `Delete` removes inactive players from the database. `Hide` keeps them and only leaves them out of `top`, `topkda`, `topassist`, `toptime`, `topweapons`, `toptk`, the join announcement and the position in `rank` |
 | `PruneOnStartup` | `false` | | Run a prune when the plugin loads |
 | `PruneCheckIntervalHours` | `6.0` | `0` or at least `0.1` | Scheduled prune interval. `0` disables the schedule |
 
@@ -422,8 +455,10 @@ Behaviour to know about:
   "DeathPenalty": 2,
   "SuicidePenalty": 3,
   "TeamKillPenalty": 5,
+  "TeamKillAssistPenalty": 0,
   "Mvp": 1,
   "BombPlant": 2,
+  "BombDefuseStart": 0,
   "BombDefuse": 3,
   "BombExplode": 3,
   "HostageRescue": 3,
@@ -453,14 +488,18 @@ With the defaults above:
 | Round MVP, bomb planted, defused or exploded, hostage rescued | the matching value | none |
 | Round won or lost | `+1` for each player on the winning team, `-1` for each on the losing team | |
 
+`IgnoreFireTeamKills` (a general setting, default `false`) takes fire out of the teamkill penalties. When a teammate dies in the fire, nobody is penalized. When somebody else kills that teammate, the player who only hurt them with fire does not pay `TeamKillAssistPenalty`; if they also hurt them with anything else, they do.
+
 `BotKillPoints` (a general setting, default `true`) decides whether killing a bot pays. With `false` the kill, `HeadshotBonus`, `KnifeKillBonus` and `TaserKillBonus` are worth `0` for the attacker, and an assist on a bot kill is worth `0`, but the kill, headshot, weapon and assist counters still go up. A human killed by a bot loses points as usual.
 
 Round and match results only count for players who actually played. When the freeze time ends the plugin remembers who is on the Terrorist or Counter-Terrorist team; at the end of the round only those players, and only while they are still on the same team, get the round points and the `rounds_won`, `rounds_lost`, `rounds_ct` and `rounds_t` stats. Switching to the winning team after dying, moving to spectator to dodge a loss, or joining late earns nothing. A match result (`matches_won`, `matches_lost`, `matches_tied`) only counts for players who played at least one round of the match on the team they finish on. If the plugin was loaded in the middle of a round or match there is nothing to compare against, so everybody on a team counts until the next round starts.
 
-The hostage and bomb handling values are `0` (off) by default. Set them to turn them on:
+These values are `0` (off) by default. Set them to turn them on:
 
 | Setting | Who | When |
 | --- | --- | --- |
+| `TeamKillAssistPenalty` | `-` the teammate who assisted a teamkill | Every teamkill where the game credits the assist to a teammate of the victim |
+| `BombDefuseStart` | `+` the player who starts defusing the bomb | Once per player and round, so tapping the bomb again pays nothing. `BombDefuse` is added on top when the defuse is completed |
 | `HostagePickUp` | `+` the player who picks up the hostage | Once per hostage and round, so picking the same hostage up again pays nothing |
 | `HostageKillPenalty` | `-` the player who kills a hostage | Every hostage killed. Hostages only take damage with `mp_hostages_takedamage 1`, which is off by default in CS2 |
 | `C4PickUp` | `+` the player who picks up the bomb | Once per player and round. The bomb handed out at spawn does not count |

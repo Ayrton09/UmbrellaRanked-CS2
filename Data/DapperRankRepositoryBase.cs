@@ -254,6 +254,35 @@ internal abstract class DapperRankRepositoryBase : IRankRepository
         return rows.ToList();
     }
 
+    // A plain total, like playtime, so it has no minimum of kills.
+    public async Task<IReadOnlyList<TopEntry>> GetTopAssistsAsync(int limit, int hideInactiveDays, CancellationToken cancellationToken)
+    {
+        var activeFilter = hideInactiveDays > 0 ? $"AND {GetActivePredicate("last_seen")}" : string.Empty;
+        var sql = $"""
+            SELECT
+                COALESCE(NULLIF(name, ''), 'Unknown') AS Name,
+                COALESCE(kills, 0) AS Kills,
+                COALESCE(deaths, 0) AS Deaths,
+                COALESCE(assists, 0) AS Assists,
+                COALESCE(points, 0) AS Points,
+                ((COALESCE(kills, 0) + COALESCE(assists, 0)) * 1.0e0 / CASE WHEN COALESCE(deaths, 0) = 0 THEN 1 ELSE deaths END) AS Kda,
+                COALESCE(playtime, 0) AS PlaytimeSeconds
+            FROM ur_cs2_player_stats
+            WHERE assists > 0
+              {activeFilter}
+            ORDER BY assists DESC, kills DESC, name ASC, steamid ASC
+            LIMIT @Limit;
+            """;
+
+        await using var connection = await OpenConnectionAsync(cancellationToken);
+        var rows = await connection.QueryAsync<TopEntry>(new CommandDefinition(
+            sql,
+            new { Limit = limit, ActiveCutoff = GetInactiveCutoff(hideInactiveDays) },
+            cancellationToken: cancellationToken));
+
+        return rows.ToList();
+    }
+
     // A slice of the same ordered set GetTopPlayersAsync lists, starting at the zero based
     // offset. The player asked about stays visible even when Hide would filter them out.
     public async Task<IReadOnlyList<RankWindowEntry>> GetRankWindowAsync(int minimumKills, int offset, int limit, RankingMode rankingMode, int hideInactiveDays, string alwaysVisibleSteamId, CancellationToken cancellationToken)
