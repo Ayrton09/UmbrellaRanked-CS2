@@ -50,6 +50,7 @@ Umbrella Ranked keeps a persistent ranking for the real players of a CS2 server.
 | **Ranking** | Two modes, `Points` or `Kda`, with a full tie-breaker chain so positions are stable. Players appear in the lists once they reach `MinimumKillsRequired` |
 | **Web panel friendly** | Players are keyed by SteamID64, the format web panels and other plugins use. Older Steam2 rows are converted automatically |
 | **Storage** | MySQL / MariaDB or SQLite, chosen explicitly through `DatabaseMode`. No silent fallback: a misconfigured backend refuses to load instead of quietly losing data |
+| **Targets** | Optional: extra points for taking down the player ranked right above you, and a penalty when the one right below gets you |
 | **Menus** | Built-in WASD menu with pagination, per-entry detail pages and a reset confirmation prompt |
 | **Announcements** | Join announcements for top-ranked players, with an optional Top #1 sound |
 | **Durability** | Periodic autosave plus saves on disconnect, map end and plugin unload. Failed loads are retried automatically |
@@ -124,6 +125,16 @@ Replace the plugin folder contents with the new release (keep `data/` if you use
 
 > [!IMPORTANT]
 > Always replace `lang/` too. A server language without its own file (German, French, Turkish...) falls back to the English texts, but a key missing from every file shows its raw name in chat.
+
+**From 1.6.0 to 1.7.0**
+
+- Replace `lang/`: new `target.*`, `nemesis.penalty` and `chicken.penalty` keys.
+- New optional `Targets` section, off by default: extra points for killing the player ranked right above you. See [Targets](#targets).
+- New `ChickenKillPenalty` point setting, `0` (off) by default, for players who kill chickens. See [Points](#points).
+- Assists on a teammate no longer count. The game gives one to a player who hurt a teammate before an enemy killed them, and it used to add the `Assist` points.
+- Stats are no longer loaded or saved when the server reports a SteamID that is not the player's own, so a mix-up during a map change does not give a player somebody else's stats. The log shows a `SteamID mismatch` warning. See [How players are identified](#how-players-are-identified).
+- A player's kills no longer stop counting when, after a map change gave them another slot, somebody leaves from the one they had before.
+- No database or dependency changes.
 
 **From 1.5.2 to 1.6.0**
 
@@ -322,11 +333,38 @@ Notes:
 - The first round after a player joins (or after the plugin loads) only records the positions, so messages start on the next one.
 - The periodic autosave keeps running as usual.
 
+### Targets
+
+```json
+"Targets": {
+  "Enabled": false,
+  "Multiplier": 3,
+  "NemesisDeathPenalty": false,
+  "Notify": true
+}
+```
+
+The player ranked right above you is your target, and the one right below you is your nemesis.
+
+| Setting | Default | Limits | Description |
+| --- | --- | --- | --- |
+| `Enabled` | `false` | | Turn targets on. Needs `RankingMode` `Points`; with `Kda` it is disabled with a warning |
+| `Multiplier` | `3` | `1` to `10` | Points for killing your target, bonuses included, and for assisting in their death are multiplied by this |
+| `NemesisDeathPenalty` | `false` | | When your nemesis kills you, you also lose what the kill is worth (`Kill` plus its bonuses), on top of the normal death penalty. When they only assist, you also lose `Assist` |
+| `Notify` | `true` | | Private messages: your rank, target and nemesis when they change, the points of a target kill and the extra points your nemesis cost you |
+
+- Target and nemesis are the exact players above and below you, online or not. The messages only name the ones who are on the server.
+- They are assigned when a round ends and stay the same until the next one ends, so there are none in the first round after the plugin loads. A player who joins gets theirs at the end of that round.
+- Turning it on also saves the stats when each round ends, like `RoundEnd.UpdateRanks`.
+- Only ranked players (`MinimumKillsRequired`) have a target. Bots, teamkills and suicides never count.
+- The target message already shows your rank, so it replaces the one of `RoundEnd.NotifyRankChange` in the rounds where you get both. Leave that one on to also hear about your position when neither of the two is on the server.
+- A player who resets their rank loses their target and nemesis right away.
+
 ### Persistence and maintenance
 
 | Setting | Default | Limits | Description |
 | --- | --- | --- | --- |
-| `AutosaveIntervalSeconds` | `120.0` | `0` or at least `10` | Periodic save interval. `0` disables the periodic save (disconnect, map end and unload still save) |
+| `AutosaveIntervalSeconds` | `120.0` | `0` or at least `10` | Periodic save interval. `0` disables the periodic save (disconnect, map end, unload and, with `RoundEnd.UpdateRanks`, the end of each round still save) |
 | `PruneInactiveDays` | `35` | `0` or `1` to `3650` | Delete or hide (see `PruneMode`) players unseen for this many days. `0` disables both. With `Delete` the players are gone for good, so a short window also deletes regulars who skip a few days |
 | `PruneMode` | `Delete` | `Delete` or `Hide` | `Delete` removes inactive players from the database. `Hide` keeps them and only leaves them out of `top`, `topkda`, `topassist`, `toptime`, `topweapons`, `toptk`, the join announcement and the position in `rank` |
 | `PruneOnStartup` | `false` | | Run a prune when the plugin loads |
@@ -466,6 +504,7 @@ Behaviour to know about:
   "HostageKillPenalty": 0,
   "C4PickUp": 0,
   "C4DropPenalty": 0,
+  "ChickenKillPenalty": 0,
   "TeamWin": 1,
   "TeamLossPenalty": 1
 }
@@ -484,7 +523,7 @@ With the defaults above:
 | Knife or zeus kill with a headshot | `+6` / `+5` | `-6` / `-5` |
 | Suicide | none | `-5` (`DeathPenalty` + `SuicidePenalty`) |
 | Teamkill | `-5` | no points lost, but the death still counts in their stats |
-| Assist | `+1` | none |
+| Assist, except on a teammate | `+1` | none |
 | Round MVP, bomb planted, defused or exploded, hostage rescued | the matching value | none |
 | Round won or lost | `+1` for each player on the winning team, `-1` for each on the losing team | |
 
@@ -504,6 +543,7 @@ These values are `0` (off) by default. Set them to turn them on:
 | `HostageKillPenalty` | `-` the player who kills a hostage | Every hostage killed. Hostages only take damage with `mp_hostages_takedamage 1`, which is off by default in CS2 |
 | `C4PickUp` | `+` the player who picks up the bomb | Once per player and round. The bomb handed out at spawn does not count |
 | `C4DropPenalty` | `-` the player who drops the bomb | Every drop while alive. Dropping it by getting killed costs nothing |
+| `ChickenKillPenalty` | `-` the player who kills a chicken | Every chicken killed with a gun, a knife or the zeus. Grenades, fire and the bomb are free. The player gets a chat message |
 
 Bomb pickups and drops during freeze time are ignored, so handing the bomb to a teammate before the round starts is free.
 
@@ -516,6 +556,7 @@ Stats are never counted during warmup, while fewer than `MinimumPlayersForStats`
 Stats are keyed by the player's **authorized** SteamID64, the one Steam has validated.
 
 - A player who reaches the server before Steam has authorized them is loaded as soon as the authorization arrives. If it takes more than 60 seconds the log shows a warning and the player is not tracked meanwhile.
+- The authorized SteamID must be the same one the player's own controller has. When they differ, the player is not loaded or saved, the log shows a `SteamID mismatch` warning with both IDs, and it is checked again every second. A player whose stats are already loaded keeps them.
 - The unverified `SteamID` field is used as a fallback **only when `sv_lan` is `1`**, because a LAN server has no Steam authentication at all. On an internet server it is never trusted.
 - Reconnects reuse the live session of the same SteamID, and a session of a player who left is kept only until its last save completes. When a player reconnects while their session is still in memory, nothing is loaded again and the join announcement for top players is **not** repeated. This is intentional.
 - If loading a player's data from the database fails (for example the database is down), the plugin retries from the game thread with a growing delay of 15, 30, 60 and then every 120 seconds, and the player's stats stay untouched in the meantime. Until the load succeeds, commands answer that the data is still loading.
@@ -533,6 +574,8 @@ Players: connected 12, loaded 12, loading 0, sessions 12
 Pending saves: 3 | Autosave: on | Menus: 1
 Top cache: 4 entries | TTL: 20s | Last refresh: 2026-08-27 01:14:02 UTC
 Nearby: css_points | Range: 1
+Round end: update on | Rank change messages: on | New top 1: on
+Targets: on (x3), 12 assigned | Nemesis penalty: off
 cs2-tags: off
 Last autosave OK: 2026-08-27 01:13:44 UTC | Last error: none
 ```
@@ -541,6 +584,7 @@ Last autosave OK: 2026-08-27 01:13:44 UTC | Last error: none
 - **loaded** lower than **connected** for a long time: the backend is not answering or a player is not authorized yet; see `Last error` and the log.
 - **Last error** set while **Last autosave OK** is stale: writes are failing and stats are only in memory.
 - **Nearby**: the registered names of the `points` command (`off` when `NearbyRanks.Commands` is empty) and the range.
+- **Targets**: how many connected players have one. It is `0` until the first round ends.
 - **cs2-tags**: `off` (integration disabled), `missing` (Umbrella Tags is not installed), `too old` (an old cs2-tags instead of Umbrella Tags), `waiting for cs2-tags` (installed but not loaded right now) or `bound, applied N, positions M, last refresh T` (working).
 
 The plugin logs to the normal CounterStrikeSharp logs in `addons/counterstrikesharp/logs/`.

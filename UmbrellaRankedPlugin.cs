@@ -33,6 +33,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
     private const double MinimumAllowedPruneCheckIntervalHours = 0.1;
     private const double MaximumAllowedTopCacheSeconds = 3600.0;
     private const int MaximumAllowedPointValue = 10000;
+    private const int MaxPlayerSlots = 64;
     private const int MaximumAllowedListSize = 500;
     private const int MaximumAllowedSqliteBusyTimeoutSeconds = SqliteRankRepository.MaxBusyTimeoutSeconds;
     private const double LoadRetryScanIntervalMilliseconds = 1000.0;
@@ -91,6 +92,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
 
     // Pending round update: TickCount64 at which it runs, null when there is none.
     private readonly RoundRankTracker _roundRankTracker = new();
+    private readonly TargetBoard _targetBoard = new();
     private long? _roundUpdateDueTick;
     private volatile bool _roundUpdateInFlight;
     private CachedBoolCvar? _teammatesAreEnemiesCvar;
@@ -110,7 +112,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
     private IReadOnlyList<string> _nearbyCommandNames = [];
     private readonly HashSet<string> _nearbyChatWords = new(StringComparer.Ordinal);
 
-    public override string ModuleVersion => "1.6.0";
+    public override string ModuleVersion => "1.7.0";
     public override string ModuleAuthor => "Ayrton09";
     public override string ModuleDescription => string.Empty;
 
@@ -208,6 +210,13 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         {
             Logger.LogWarning("RankingMode must be Points or Kda. Falling back to Points.");
             config.RankingMode = RankingMode.Points;
+        }
+
+        // After RankingMode: Targets depends on it.
+        config.Targets ??= new UmbrellaRankedConfig.TargetsSettings();
+        foreach (var warning in UmbrellaRankedConfig.TargetsSettings.Normalize(config.Targets, config.RankingMode))
+        {
+            Logger.LogWarning("{Warning}", warning);
         }
 
         if (!Enum.IsDefined(config.Top1Sound.PlaybackMode))
@@ -599,28 +608,131 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         }
         else if (IsRealPlayer(attacker) && !isSuicide)
         {
-            rankService.TryRecordKill(
-                attacker!,
-                @event.Weapon,
-                @event.Headshot,
-                ScoringRules.ApplyBotRule(GetKillPointValue(@event), victimIsBot, Config.BotKillPoints));
+            var killPoints = ScoringRules.ApplyBotRule(GetKillPointValue(@event), victimIsBot, Config.BotKillPoints);
+            var killedTarget = IsTargetOf(attacker!, victim);
+            if (killedTarget)
+            {
+                killPoints *= Config.Targets.Multiplier;
+            }
+
+            if (rankService.TryRecordKill(attacker!, @event.Weapon, @event.Headshot, killPoints) && killedTarget && killPoints > 0)
+            {
+                NotifyTarget(attacker!, "target.bonus", victim!, killPoints);
+            }
         }
 
-        if (!isSuicide &&
+        // The game also credits a teammate of the victim who had hurt them: that is no assist.
+        var isAssist = !isSuicide &&
             !isTeamKill &&
             IsRealPlayer(assister) &&
             !IsSamePlayer(assister, attacker) &&
-            !IsSamePlayer(assister, victim))
+            !IsSamePlayer(assister, victim) &&
+            !(victim is { IsValid: true } && IsSameTeam(assister!, victim));
+        if (isAssist)
         {
-            rankService.TryRecordAssist(assister!, ScoringRules.ApplyBotRule(Config.Points.Assist, victimIsBot, Config.BotKillPoints));
+            var assistPoints = ScoringRules.ApplyBotRule(Config.Points.Assist, victimIsBot, Config.BotKillPoints);
+            var assistedOnTarget = IsTargetOf(assister!, victim);
+            if (assistedOnTarget)
+            {
+                assistPoints *= Config.Targets.Multiplier;
+            }
+
+            if (rankService.TryRecordAssist(assister!, assistPoints) && assistedOnTarget && assistPoints > 0)
+            {
+                NotifyTarget(assister!, "target.bonus", victim!, assistPoints);
+            }
         }
 
         if (IsRealPlayer(victim))
         {
-            rankService.TryRecordDeath(victim!, GetDeathPenaltyValue(@event, isSuicide, isTeamKill));
+            var nemesis = isSuicide || isTeamKill ? null : GetNemesisInvolved(victim!, attacker, isAssist ? assister : null);
+            var nemesisPenalty = nemesis == null
+                ? 0
+                : IsSamePlayer(nemesis, attacker) ? GetKillPointValue(@event) : Config.Points.Assist;
+
+            if (rankService.TryRecordDeath(victim!, GetDeathPenaltyValue(@event, isSuicide, isTeamKill) + nemesisPenalty) && nemesisPenalty > 0)
+            {
+                NotifyTarget(victim!, "nemesis.penalty", nemesis!, nemesisPenalty);
+            }
         }
 
         return HookResult.Continue;
+    }
+
+    private bool IsTargetOf(CCSPlayerController hunter, CCSPlayerController? victim)
+    {
+        return Config.Targets.Enabled &&
+            IsRealPlayer(victim) &&
+            _targetBoard.IsTarget(TryGetStorageSteamId(hunter), TryGetStorageSteamId(victim!));
+    }
+
+    /// <returns>The victim's nemesis when they made the kill or assisted in it.</returns>
+    private CCSPlayerController? GetNemesisInvolved(CCSPlayerController victim, CCSPlayerController? attacker, CCSPlayerController? assister)
+    {
+        if (!Config.Targets.Enabled || !Config.Targets.NemesisDeathPenalty)
+        {
+            return null;
+        }
+
+        var victimId = TryGetStorageSteamId(victim);
+        if (IsRealPlayer(attacker) && _targetBoard.IsNemesis(victimId, TryGetStorageSteamId(attacker!)))
+        {
+            return attacker;
+        }
+
+        return IsRealPlayer(assister) && _targetBoard.IsNemesis(victimId, TryGetStorageSteamId(assister!))
+            ? assister
+            : null;
+    }
+
+    private void NotifyTarget(CCSPlayerController player, string key, CCSPlayerController other, int points)
+    {
+        if (Config.Targets.Notify && _sessionService?.TryGetSession(other, out var session) == true)
+        {
+            PrintLocalized(player, key, session.LastKnownName, points);
+        }
+    }
+
+    // Fired for whatever dies that is not a player.
+    [GameEventHandler]
+    public HookResult OnOtherDeath(EventOtherDeath @event, GameEventInfo info)
+    {
+        if (Config.Points.ChickenKillPenalty <= 0 ||
+            !IsChicken(@event.Othertype) ||
+            !IsAimedWeapon(@event.Weapon) ||
+            !TryGetCompetitiveRankService(out var rankService))
+        {
+            return HookResult.Continue;
+        }
+
+        // The low byte of a user id is the slot. With no attacker it is out of range, and the
+        // lookup would hand back an unrelated entity as if it were a player.
+        var slot = @event.Attacker & 0xFF;
+        if (slot >= MaxPlayerSlots)
+        {
+            return HookResult.Continue;
+        }
+
+        var player = Utilities.GetPlayerFromSlot(slot);
+        if (IsRealPlayer(player) && rankService.TryRecordPoints(player!, -Config.Points.ChickenKillPenalty))
+        {
+            PrintLocalized(player!, "chicken.penalty", Config.Points.ChickenKillPenalty);
+        }
+
+        return HookResult.Continue;
+    }
+
+    private static bool IsChicken(string? entityType)
+    {
+        return string.Equals(entityType, "chicken", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(entityType, "CChicken", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Guns, knives and the zeus. A grenade, fire or the bomb can catch a chicken by accident.
+    private bool IsAimedWeapon(string? rawWeapon)
+    {
+        return _weaponStatsService != null &&
+            ResolveWeaponCategoryId(_weaponStatsService.NormalizeWeaponName(rawWeapon)) is not ("grenades" or "other");
     }
 
     [GameEventHandler]
@@ -799,7 +911,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         if (TryGetCompetitiveRankService(out var rankService))
         {
             RecordRoundResults(@event.Winner, rankService);
-            if (Config.RoundEnd.IsActive)
+            if (Config.RoundEnd.IsActive || Config.Targets.Enabled)
             {
                 _roundUpdateDueTick = Environment.TickCount64 + RoundUpdateDelayMilliseconds;
             }
@@ -862,6 +974,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         {
             _commandCooldownService?.Clear(session.SteamId);
             _roundRankTracker.Forget(session.SteamId);
+            _targetBoard.ForgetAnnounced(session.SteamId);
 
             if (!session.IsResetInProgress)
             {
@@ -1045,7 +1158,19 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
                 ? await _rankService.GetLeaderSteamIdAsync(Config.MinimumKillsRequired, Config.RankingMode, hiddenDays, _shutdownToken)
                 : null;
 
-            EnqueueMainThreadAction(() => AnnounceRoundChanges(positions, leader));
+            var pairs = Config.Targets.Enabled
+                ? TargetBoard.Build(await _rankService.GetRankingAsync(Config.MinimumKillsRequired, Config.RankingMode, hiddenDays, _shutdownToken), steamIds)
+                : null;
+
+            EnqueueMainThreadAction(() =>
+            {
+                if (pairs != null)
+                {
+                    _targetBoard.Replace(pairs);
+                }
+
+                AnnounceRoundChanges(positions, leader, pairs);
+            });
         }
         finally
         {
@@ -1053,7 +1178,66 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         }
     }
 
-    private void AnnounceRoundChanges(IReadOnlyDictionary<string, int>? positions, string? leader)
+    // Only names players who are here: an absent target or nemesis is still in effect if
+    // they join before the round ends, but there is nobody to look for yet.
+    /// <returns>The players who got a message, which already tells them their position.</returns>
+    private HashSet<string> AnnounceTargets(IReadOnlyDictionary<string, TargetPair> pairs)
+    {
+        var told = new HashSet<string>(StringComparer.Ordinal);
+        if (_sessionService == null || !Config.Targets.Notify)
+        {
+            return told;
+        }
+
+        foreach (var (steamId, pair) in pairs)
+        {
+            if (!_sessionService.TryGetSessionBySteamId(steamId, out var session) ||
+                !_sessionService.TryGetConnectedPlayer(session, out var player))
+            {
+                continue;
+            }
+
+            var target = GetConnectedName(pair.TargetSteamId);
+            var nemesis = GetConnectedName(pair.NemesisSteamId);
+            if (!_targetBoard.ShouldAnnounce(
+                steamId,
+                target != null ? pair.TargetSteamId : null,
+                nemesis != null ? pair.NemesisSteamId : null))
+            {
+                continue;
+            }
+
+            told.Add(steamId);
+            if (target != null && nemesis != null)
+            {
+                PrintLocalized(player, "target.announce.both", pair.Position, target, nemesis);
+            }
+            else if (target != null)
+            {
+                PrintLocalized(player, "target.announce.target", pair.Position, target);
+            }
+            else
+            {
+                PrintLocalized(player, "target.announce.nemesis", pair.Position, nemesis!);
+            }
+        }
+
+        return told;
+    }
+
+    private string? GetConnectedName(string? steamId)
+    {
+        return steamId != null &&
+            _sessionService!.TryGetSessionBySteamId(steamId, out var session) &&
+            _sessionService.TryGetConnectedPlayer(session, out _)
+            ? session.LastKnownName
+            : null;
+    }
+
+    private void AnnounceRoundChanges(
+        IReadOnlyDictionary<string, int>? positions,
+        string? leader,
+        IReadOnlyDictionary<string, TargetPair>? pairs)
     {
         if (_sessionService == null)
         {
@@ -1072,6 +1256,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
             PlayTop1Sound();
         }
 
+        var toldTheirPosition = pairs != null ? AnnounceTargets(pairs) : [];
         if (positions == null)
         {
             return;
@@ -1083,6 +1268,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         foreach (var change in _roundRankTracker.Update(connected))
         {
             if (string.Equals(change.SteamId, announcedLeader, StringComparison.Ordinal) ||
+                toldTheirPosition.Contains(change.SteamId) ||
                 !_sessionService.TryGetSessionBySteamId(change.SteamId, out var session) ||
                 !_sessionService.TryGetConnectedPlayer(session, out var player))
             {
@@ -1365,7 +1551,8 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         Reply(player, commandInfo, $"Pending saves: {sessions.PendingSaveSessions} | Autosave: {(autosave.IsRunning ? "on" : "off")} | Menus: {activeMenus}");
         Reply(player, commandInfo, $"Top cache: {rankStatus.CachedLeaderboardCount} entries | TTL: {Config.TopCacheSeconds:n0}s | Last refresh: {FormatStatusTime(rankStatus.LastCacheRefreshUtc)}");
         Reply(player, commandInfo, $"Nearby: {(_nearbyCommandNames.Count > 0 ? string.Join(", ", _nearbyCommandNames.Select(name => "css_" + name)) : "off")} | Range: {Config.NearbyRanks.Range}");
-        Reply(player, commandInfo, $"Round end: update {(Config.RoundEnd.IsActive ? "on" : "off")} | Rank change messages: {(Config.RoundEnd.NotifyRankChange ? "on" : "off")} | New top 1: {(Config.RoundEnd.AnnounceNewTop1 ? "on" : "off")}");
+        Reply(player, commandInfo, $"Round end: update {(Config.RoundEnd.IsActive || Config.Targets.Enabled ? "on" : "off")} | Rank change messages: {(Config.RoundEnd.NotifyRankChange ? "on" : "off")} | New top 1: {(Config.RoundEnd.AnnounceNewTop1 ? "on" : "off")}");
+        Reply(player, commandInfo, $"Targets: {(Config.Targets.Enabled ? $"on (x{Config.Targets.Multiplier}), {_targetBoard.Count} assigned" : "off")} | Nemesis penalty: {(Config.Targets.Enabled && Config.Targets.NemesisDeathPenalty ? "on" : "off")}");
         Reply(player, commandInfo, $"cs2-tags: {(Config.Cs2Tags.Enabled ? _rankTagService?.StatusLine() ?? "off" : "off")}");
         Reply(player, commandInfo, $"Last autosave OK: {FormatStatusTime(autosave.LastSuccessUtc)} | Last error: {(string.IsNullOrWhiteSpace(autosave.LastError) ? "none" : autosave.LastError)}");
     }
@@ -1827,6 +2014,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         switch (outcome)
         {
             case ResetRankOutcome.Success:
+                EnqueueMainThreadAction(() => _targetBoard.Remove(steamId));
                 _rankTagService?.RequestRefresh();
                 QueueForSession(session, player => PrintLocalized(player, "reset.success"));
                 break;
@@ -2055,7 +2243,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
                 {
                     pending.Warned = true;
                     Logger.LogWarning(
-                        "Player in slot {Slot} has been connected for over {Seconds}s without an authorized SteamID. Their stats are not tracked until Steam authorizes them.",
+                        "Player in slot {Slot} has been connected for over {Seconds}s without a SteamID confirmed by Steam. Their stats are not tracked until they have one.",
                         slot,
                         MissingSteamIdWarningSeconds);
                 }
@@ -3129,6 +3317,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         points.HostageKillPenalty = ClampPointValue(points.HostageKillPenalty, nameof(points.HostageKillPenalty));
         points.C4PickUp = ClampPointValue(points.C4PickUp, nameof(points.C4PickUp));
         points.C4DropPenalty = ClampPointValue(points.C4DropPenalty, nameof(points.C4DropPenalty));
+        points.ChickenKillPenalty = ClampPointValue(points.ChickenKillPenalty, nameof(points.ChickenKillPenalty));
         points.TeamWin = ClampPointValue(points.TeamWin, nameof(points.TeamWin));
         points.TeamLossPenalty = ClampPointValue(points.TeamLossPenalty, nameof(points.TeamLossPenalty));
     }

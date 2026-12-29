@@ -11,6 +11,7 @@ public sealed class PlayerSessionService
 {
     private readonly ConcurrentDictionary<string, PlayerSession> _sessionsBySteamId = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<int, string> _steamIdsBySlot = new();
+    private readonly ConcurrentDictionary<int, (ulong Authorized, ulong Own)> _reportedMismatches = new();
     private readonly ILogger _logger;
     private readonly Func<bool> _allowUnauthenticatedSteamId;
     private int _connectedPlayerCount;
@@ -150,7 +151,10 @@ public sealed class PlayerSessionService
 
         if (_steamIdsBySlot.TryGetValue(slot, out var steamId) &&
             steamId != null &&
-            _sessionsBySteamId.TryGetValue(steamId, out var matchedSession))
+            _sessionsBySteamId.TryGetValue(steamId, out var matchedSession) &&
+            // A player can get another slot on a map change, and the old one still points at
+            // them until somebody else is identified there.
+            matchedSession.Slot == slot)
         {
             session = matchedSession;
             return true;
@@ -216,17 +220,14 @@ public sealed class PlayerSessionService
 
     public void HandleDisconnect(int slot, DateTimeOffset nowUtc)
     {
-        if (!_steamIdsBySlot.TryRemove(slot, out var steamId))
-        {
-            return;
-        }
+        _reportedMismatches.TryRemove(slot, out _);
 
-        if (_sessionsBySteamId.TryGetValue(steamId, out var session))
+        var isCurrent = TryGetSessionBySlot(slot, out var session);
+        _steamIdsBySlot.TryRemove(slot, out _);
+
+        if (isCurrent && session.MarkDisconnected(nowUtc))
         {
-            if (session.MarkDisconnected(nowUtc))
-            {
-                Interlocked.Decrement(ref _connectedPlayerCount);
-            }
+            Interlocked.Decrement(ref _connectedPlayerCount);
         }
     }
 
@@ -307,25 +308,46 @@ public sealed class PlayerSessionService
 
     private ulong TryGetSteamId64(CCSPlayerController player)
     {
+        var own = ReadOwnSteamId64(player);
+
+        // Steam already vouched for this connection when its session was attached, so the
+        // session keeps its player even if the authorized SteamID starts to read as another.
+        if (own != 0 &&
+            TryGetSessionBySlot(player.Slot, out var session) &&
+            session.SteamId64 == own &&
+            IsSessionOfConnection(session, player))
+        {
+            return own;
+        }
+
+        var authorized = ReadAuthorizedSteamId64(player);
+
+        // The controller's SteamID is whatever the client claimed and has not been checked
+        // against Steam, so alone it is only trusted when the server has no Steam auth at all.
+        var steamId64 = SteamIdCheck.Resolve(authorized, own, _allowUnauthenticatedSteamId(), out var mismatch);
+        if (mismatch)
+        {
+            ReportMismatch(player, authorized, own);
+        }
+
+        return steamId64;
+    }
+
+    private ulong ReadAuthorizedSteamId64(CCSPlayerController player)
+    {
         try
         {
-            if (player.AuthorizedSteamID is { } authorizedSteamId)
-            {
-                return authorizedSteamId.SteamId64;
-            }
+            return player.AuthorizedSteamID?.SteamId64 ?? 0;
         }
         catch (Exception exception)
         {
             _logger.LogDebug(exception, "AuthorizedSteamID lookup failed for slot {Slot}", player.Slot);
-        }
-
-        // The raw SteamID field is whatever the client claimed and has not been checked
-        // against Steam, so it is only trusted when the server has no Steam auth at all.
-        if (!_allowUnauthenticatedSteamId())
-        {
             return 0;
         }
+    }
 
+    private ulong ReadOwnSteamId64(CCSPlayerController player)
+    {
         try
         {
             return player.SteamID;
@@ -333,17 +355,36 @@ public sealed class PlayerSessionService
         catch (Exception exception)
         {
             _logger.LogDebug(exception, "SteamID lookup failed for slot {Slot}", player.Slot);
+            return 0;
+        }
+    }
+
+    // Once per slot and pair: this runs on every kill and every retry.
+    private void ReportMismatch(CCSPlayerController player, ulong authorized, ulong own)
+    {
+        if (_reportedMismatches.TryGetValue(player.Slot, out var reported) && reported == (authorized, own))
+        {
+            return;
         }
 
-        return 0;
+        _reportedMismatches[player.Slot] = (authorized, own);
+        _logger.LogWarning(
+            "SteamID mismatch for {Name} in slot {Slot}: authorized as {Authorized}, but the player is {Own}. " +
+            "Their stats are neither loaded nor saved until both match, so they cannot mix with another player's.",
+            player.PlayerName,
+            player.Slot,
+            authorized,
+            own);
+    }
+
+    private static bool IsSessionOfConnection(PlayerSession session, CCSPlayerController player)
+    {
+        return session.IsConnected && session.Slot == player.Slot && session.UserId == player.UserId;
     }
 
     private bool IsSameLivePlayer(CCSPlayerController player, PlayerSession session)
     {
-        if (!IsRealPlayer(player) ||
-            !session.IsConnected ||
-            session.Slot != player.Slot ||
-            session.UserId != player.UserId)
+        if (!IsRealPlayer(player) || !IsSessionOfConnection(session, player))
         {
             return false;
         }

@@ -35,6 +35,7 @@
     "HostageKillPenalty": 0,
     "C4PickUp": 0,
     "C4DropPenalty": 0,
+    "ChickenKillPenalty": 0,
     "TeamWin": 1,
     "TeamLossPenalty": 1
   },
@@ -52,6 +53,12 @@
   "NearbyRanks": {
     "Commands": [ "points" ],
     "Range": 1
+  },
+  "Targets": {
+    "Enabled": false,
+    "Multiplier": 3,
+    "NemesisDeathPenalty": false,
+    "Notify": true
   },
   "RoundEnd": {
     "UpdateRanks": false,

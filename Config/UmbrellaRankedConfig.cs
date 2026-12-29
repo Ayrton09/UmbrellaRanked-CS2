@@ -89,6 +89,9 @@ public sealed class UmbrellaRankedConfig : BasePluginConfig
     [JsonPropertyName("NearbyRanks")]
     public NearbyRanksSettings NearbyRanks { get; set; } = new();
 
+    [JsonPropertyName("Targets")]
+    public TargetsSettings Targets { get; set; } = new();
+
     [JsonPropertyName("RoundEnd")]
     public RoundEndSettings RoundEnd { get; set; } = new();
 
@@ -193,6 +196,9 @@ public sealed class UmbrellaRankedConfig : BasePluginConfig
         [JsonPropertyName("C4DropPenalty")]
         public int C4DropPenalty { get; set; }
 
+        [JsonPropertyName("ChickenKillPenalty")]
+        public int ChickenKillPenalty { get; set; }
+
         [JsonPropertyName("TeamWin")]
         public int TeamWin { get; set; } = 1;
 
@@ -262,6 +268,44 @@ public sealed class UmbrellaRankedConfig : BasePluginConfig
             if (settings.Enabled && settings.ScoreTag.Length == 0 && settings.ChatTag.Length == 0)
             {
                 warnings.Add("Cs2Tags.Enabled is true but ScoreTag and ChatTag are both empty, so the integration is disabled.");
+                settings.Enabled = false;
+            }
+
+            return warnings;
+        }
+    }
+
+    public sealed class TargetsSettings
+    {
+        public const int MinMultiplier = 1;
+        public const int MaxMultiplier = 10;
+
+        [JsonPropertyName("Enabled")]
+        public bool Enabled { get; set; }
+
+        [JsonPropertyName("Multiplier")]
+        public int Multiplier { get; set; } = 3;
+
+        [JsonPropertyName("NemesisDeathPenalty")]
+        public bool NemesisDeathPenalty { get; set; }
+
+        [JsonPropertyName("Notify")]
+        public bool Notify { get; set; } = true;
+
+        // Fixes invalid values in place and returns the warnings to log.
+        public static IReadOnlyList<string> Normalize(TargetsSettings settings, RankingMode rankingMode)
+        {
+            var warnings = new List<string>();
+            var clamped = Math.Clamp(settings.Multiplier, MinMultiplier, MaxMultiplier);
+            if (clamped != settings.Multiplier)
+            {
+                warnings.Add($"Targets.Multiplier must be between {MinMultiplier} and {MaxMultiplier}. Clamping {settings.Multiplier} to {clamped}.");
+                settings.Multiplier = clamped;
+            }
+
+            if (settings.Enabled && rankingMode != RankingMode.Points)
+            {
+                warnings.Add("Targets only works with RankingMode Points, because points do not move the ranking in Kda mode. Disabling it.");
                 settings.Enabled = false;
             }
 

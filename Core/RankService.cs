@@ -340,6 +340,12 @@ public sealed class RankService
             cancellationToken);
     }
 
+    /// <summary>Every ranked SteamID in ranking order.</summary>
+    public Task<IReadOnlyList<string>> GetRankingAsync(int minimumKills, RankingMode rankingMode, int hideInactiveDays, CancellationToken cancellationToken)
+    {
+        return _repository.GetTopSteamIdsAsync(minimumKills, int.MaxValue, rankingMode, hideInactiveDays, string.Empty, cancellationToken);
+    }
+
     public async Task<string?> GetLeaderSteamIdAsync(int minimumKills, RankingMode rankingMode, int hideInactiveDays, CancellationToken cancellationToken)
     {
         var steamIds = await _repository.GetTopSteamIdsAsync(minimumKills, 1, rankingMode, hideInactiveDays, string.Empty, cancellationToken);
