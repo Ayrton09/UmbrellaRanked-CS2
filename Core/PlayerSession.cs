@@ -289,9 +289,21 @@ public sealed class PlayerSession
         }
     }
 
-    // Unlike TryApplyPoints this counts even when the penalty is 0.
-    public bool TryApplyTeamKill(int penaltyPoints)
+    public int Points
     {
+        get
+        {
+            lock (_sync)
+            {
+                return _points;
+            }
+        }
+    }
+
+    // Unlike TryApplyPoints this counts even when the penalty is 0.
+    public bool TryApplyTeamKill(int penaltyPoints, out int lost)
+    {
+        lost = 0;
         lock (_sync)
         {
             if (!IsLoaded || IsResetInProgress)
@@ -300,14 +312,15 @@ public sealed class PlayerSession
             }
 
             _teamkills++;
-            _points = AddPointsUnsafe(-penaltyPoints);
+            lost = ApplyPointsUnsafe(-penaltyPoints);
             MarkDirtyUnsafe();
             return true;
         }
     }
 
-    public bool TryApplyRoundResult(bool playedAsCounterTerrorist, bool won, int points)
+    public bool TryApplyRoundResult(bool playedAsCounterTerrorist, bool won, int points, out int lost)
     {
+        lost = 0;
         lock (_sync)
         {
             if (!IsLoaded || IsResetInProgress)
@@ -333,7 +346,7 @@ public sealed class PlayerSession
                 _roundsLost++;
             }
 
-            _points = AddPointsUnsafe(points);
+            lost = ApplyPointsUnsafe(points);
             MarkDirtyUnsafe();
             return true;
         }
@@ -366,8 +379,9 @@ public sealed class PlayerSession
         }
     }
 
-    public bool TryApplyDeath(int penaltyPoints)
+    public bool TryApplyDeath(int penaltyPoints, out int lost)
     {
+        lost = 0;
         lock (_sync)
         {
             if (!IsLoaded || IsResetInProgress)
@@ -376,7 +390,7 @@ public sealed class PlayerSession
             }
 
             _deaths++;
-            _points = AddPointsUnsafe(-penaltyPoints);
+            lost = ApplyPointsUnsafe(-penaltyPoints);
             MarkDirtyUnsafe();
             return true;
         }
@@ -398,8 +412,9 @@ public sealed class PlayerSession
         }
     }
 
-    public bool TryApplyPoints(int points)
+    public bool TryApplyPoints(int points, out int lost)
     {
+        lost = 0;
         lock (_sync)
         {
             if (!IsLoaded || IsResetInProgress || points == 0)
@@ -407,7 +422,7 @@ public sealed class PlayerSession
                 return false;
             }
 
-            _points = AddPointsUnsafe(points);
+            lost = ApplyPointsUnsafe(points);
             MarkDirtyUnsafe();
             return true;
         }
@@ -663,6 +678,14 @@ public sealed class PlayerSession
         }
 
         return GetElapsedSecondsUnsafe(nowUtc);
+    }
+
+    /// <returns>The points really lost, which are fewer than asked when there were not enough.</returns>
+    private int ApplyPointsUnsafe(int delta)
+    {
+        var before = _points;
+        _points = AddPointsUnsafe(delta);
+        return Math.Max(0, before - _points);
     }
 
     private int AddPointsUnsafe(int delta)

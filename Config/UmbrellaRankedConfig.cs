@@ -38,6 +38,9 @@ public sealed class UmbrellaRankedConfig : BasePluginConfig
     [JsonPropertyName("IgnoreFireTeamKills")]
     public bool IgnoreFireTeamKills { get; set; }
 
+    [JsonPropertyName("NotifyPenalties")]
+    public bool NotifyPenalties { get; set; }
+
     [JsonPropertyName("Points")]
     public PointsSettings Points { get; set; } = new();
 
@@ -292,8 +295,14 @@ public sealed class UmbrellaRankedConfig : BasePluginConfig
         [JsonPropertyName("Notify")]
         public bool Notify { get; set; } = true;
 
+        [JsonPropertyName("TargetCommands")]
+        public List<string> TargetCommands { get; set; } = ["target"];
+
+        [JsonPropertyName("NemesisCommands")]
+        public List<string> NemesisCommands { get; set; } = ["nemesis"];
+
         // Fixes invalid values in place and returns the warnings to log.
-        public static IReadOnlyList<string> Normalize(TargetsSettings settings, RankingMode rankingMode)
+        public static IReadOnlyList<string> Normalize(TargetsSettings settings, RankingMode rankingMode, IReadOnlyCollection<string> usedCommands)
         {
             var warnings = new List<string>();
             var clamped = Math.Clamp(settings.Multiplier, MinMultiplier, MaxMultiplier);
@@ -307,6 +316,12 @@ public sealed class UmbrellaRankedConfig : BasePluginConfig
             {
                 warnings.Add("Targets only works with RankingMode Points, because points do not move the ranking in Kda mode. Disabling it.");
                 settings.Enabled = false;
+            }
+
+            if (settings.Enabled)
+            {
+                settings.TargetCommands = NearbyRanksSettings.NormalizeCommands("Targets.TargetCommands", settings.TargetCommands, "target", usedCommands, warnings);
+                settings.NemesisCommands = NearbyRanksSettings.NormalizeCommands("Targets.NemesisCommands", settings.NemesisCommands, "nemesis", [.. usedCommands, .. settings.TargetCommands], warnings);
             }
 
             return warnings;
@@ -354,72 +369,89 @@ public sealed class UmbrellaRankedConfig : BasePluginConfig
         [JsonPropertyName("Range")]
         public int Range { get; set; } = 1;
 
+        /// <summary>
+        /// Cleans a list of command names and adds what was wrong to <paramref name="warnings"/>.
+        /// An empty list is valid and disables the command.
+        /// </summary>
+        public static List<string> NormalizeCommands(
+            string setting,
+            List<string>? names,
+            string defaultName,
+            IReadOnlyCollection<string> alreadyUsed,
+            List<string> warnings)
+        {
+            if (names == null)
+            {
+                warnings.Add($"{setting} is null. Using the default [\"{defaultName}\"]. Use [] to disable the command.");
+                names = [defaultName];
+            }
+
+            var result = new List<string>();
+            foreach (var entry in names)
+            {
+                var typed = (entry ?? string.Empty).Trim();
+                var name = typed.ToLowerInvariant();
+                var original = entry ?? "null";
+
+                if (!string.Equals(typed, name, StringComparison.Ordinal))
+                {
+                    warnings.Add($"{setting} entry \"{original}\": the name was lower-cased.");
+                }
+
+                if (name.Length > 0 && (name[0] == '!' || name[0] == '/'))
+                {
+                    name = name[1..];
+                    warnings.Add($"{setting} entry \"{original}\": the leading '!' or '/' was removed.");
+                }
+
+                if (name.StartsWith("css_", StringComparison.Ordinal))
+                {
+                    name = name[4..];
+                    warnings.Add($"{setting} entry \"{original}\": the css_ prefix was removed.");
+                }
+
+                if (name.Length == 0)
+                {
+                    warnings.Add($"{setting} entry \"{original}\" is empty and was ignored.");
+                    continue;
+                }
+
+                if (!IsValidName(name))
+                {
+                    warnings.Add($"{setting} entry \"{original}\" is invalid (use 1 to {MaxNameLength} characters from a-z, 0-9 and _) and was ignored.");
+                    continue;
+                }
+
+                if (ReservedNames.Contains(name) || alreadyUsed.Contains(name, StringComparer.Ordinal))
+                {
+                    warnings.Add($"{setting} entry \"{original}\" is reserved (css_{name} already exists) and was ignored.");
+                    continue;
+                }
+
+                if (result.Contains(name, StringComparer.Ordinal))
+                {
+                    warnings.Add($"{setting} entry \"{original}\" is a duplicate and was ignored.");
+                    continue;
+                }
+
+                result.Add(name);
+            }
+
+            if (names.Count > 0 && result.Count == 0)
+            {
+                warnings.Add($"{setting} has no valid command left: the command is disabled.");
+            }
+
+            return result;
+        }
+
         // Fixes invalid values in place and returns the warnings to log. An empty list is
         // valid and disables the command.
         public static IReadOnlyList<string> Normalize(NearbyRanksSettings settings)
         {
             var warnings = new List<string>();
 
-            if (settings.Commands == null)
-            {
-                settings.Commands = ["points"];
-                warnings.Add("NearbyRanks.Commands is null. Using the default [\"points\"]. Use [] to disable the command.");
-            }
-            else
-            {
-                var input = settings.Commands;
-                var result = new List<string>();
-                foreach (var entry in input)
-                {
-                    var name = (entry ?? string.Empty).Trim().ToLowerInvariant();
-                    var original = entry ?? "null";
-
-                    if (name.Length > 0 && (name[0] == '!' || name[0] == '/'))
-                    {
-                        name = name[1..];
-                        warnings.Add($"NearbyRanks.Commands entry \"{original}\": the leading '!' or '/' was removed.");
-                    }
-
-                    if (name.StartsWith("css_", StringComparison.Ordinal))
-                    {
-                        name = name[4..];
-                        warnings.Add($"NearbyRanks.Commands entry \"{original}\": the css_ prefix was removed.");
-                    }
-
-                    if (name.Length == 0)
-                    {
-                        warnings.Add($"NearbyRanks.Commands entry \"{original}\" is empty and was ignored.");
-                        continue;
-                    }
-
-                    if (!IsValidName(name))
-                    {
-                        warnings.Add($"NearbyRanks.Commands entry \"{original}\" is invalid (use 1 to {MaxNameLength} characters from a-z, 0-9 and _) and was ignored.");
-                        continue;
-                    }
-
-                    if (ReservedNames.Contains(name))
-                    {
-                        warnings.Add($"NearbyRanks.Commands entry \"{original}\" is reserved (css_{name} already exists) and was ignored.");
-                        continue;
-                    }
-
-                    if (result.Contains(name, StringComparer.Ordinal))
-                    {
-                        warnings.Add($"NearbyRanks.Commands entry \"{original}\" is a duplicate and was ignored.");
-                        continue;
-                    }
-
-                    result.Add(name);
-                }
-
-                if (input.Count > 0 && result.Count == 0)
-                {
-                    warnings.Add("NearbyRanks.Commands has no valid command left: the command is disabled.");
-                }
-
-                settings.Commands = result;
-            }
+            settings.Commands = NormalizeCommands("NearbyRanks.Commands", settings.Commands, "points", [], warnings);
 
             if (settings.Range < MinRange || settings.Range > MaxRange)
             {

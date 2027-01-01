@@ -126,6 +126,15 @@ Replace the plugin folder contents with the new release (keep `data/` if you use
 > [!IMPORTANT]
 > Always replace `lang/` too. A server language without its own file (German, French, Turkish...) falls back to the English texts, but a key missing from every file shows its raw name in chat.
 
+**From 1.7.0 to 1.8.0**
+
+- Replace `lang/`: new `penalty.*`, `target.*` and `nemesis.*` keys. If you edited the texts or colors, copy your changes into the new files.
+- New `NotifyPenalties` setting, off by default: tells players in chat how many points they lose and why. See [Points](#points).
+- New `!target` and `!nemesis` commands, registered only with `Targets` on: who they are, the points between you and whether they are CT, T or offline. See [Targets](#targets).
+- The chicken and nemesis messages now show the points really lost, so a player with 0 points no longer reads that they lost some.
+- Fixed: the symbol or word at the start of a chat message was always white instead of its color.
+- No database or dependency changes.
+
 **From 1.6.0 to 1.7.0**
 
 - Replace `lang/`: new `target.*`, `nemesis.penalty` and `chicken.penalty` keys.
@@ -221,8 +230,9 @@ Each command works as `!cmd`, `/cmd` (the `css_` console command) and as a plain
 | `topweapons` · `toparmas` | Open the per-weapon leaderboard menu |
 | `resetrank` · `rrank` | Reset your own stats, with a confirmation prompt |
 | `points` | Show the players ranked right above and below you, with points or KDA depending on `RankingMode`. The command name is set in `NearbyRanks.Commands` (see [Nearby ranks](#nearby-ranks-points-command)) |
+| `target` · `nemesis` | Only with `Targets` on. Show your target or nemesis: rank, name, points between you and CT, T, spectator or offline. The names are set in `Targets` (see [Targets](#targets)) |
 
-`rank`, `top`, `topkda`, `topassist`, `toptk`, `topweapons`, `resetrank` and `points` answer "competitive ranking is disabled" while ranking is paused (see [Troubleshooting](#troubleshooting-and-faq)); `toptime` always works.
+`rank`, `top`, `topkda`, `topassist`, `toptk`, `topweapons`, `resetrank`, `points`, `target` and `nemesis` answer "competitive ranking is disabled" while ranking is paused (see [Troubleshooting](#troubleshooting-and-faq)); `toptime` always works.
 
 ### Admins
 
@@ -266,6 +276,7 @@ Start from [`samples/UmbrellaRanked.mysql.sample.json`](samples/UmbrellaRanked.m
 | `RankingMode` | `Points` | `Points` or `Kda` | How the leaderboards are ordered. An unknown value logs a warning and falls back to `Points` |
 | `BotKillPoints` | `true` | | `false` makes kills and assists on bots worth no points. They still count in the kill, headshot, weapon and assist stats. What a human loses when a bot kills them does not change |
 | `IgnoreFireTeamKills` | `false` | | With `true`, a teammate who dies in a molotov or incendiary fire is not a teamkill: no `TeamKillPenalty`, no `TeamKillAssistPenalty` and nothing in `toptk`. The victim's death still counts |
+| `NotifyPenalties` | `false` | | With `true`, players get a private chat message every time they lose points, with the reason and the amount. See [Points](#points) |
 | `MinimumKillsRequired` | `100` | at least `100` | Kills needed to appear in ranked lists and to get a position |
 | `MinimumPlayersForStats` | `4` | at least `1` | Real players connected before competitive stats count |
 | `DisabledRankMapPatterns` | surf / mg / bhop / jb / dr / deathrun | `*` wildcard | Map patterns where competitive ranking pauses. Matched against the full map name and its last path segment, case-insensitive |
@@ -340,7 +351,9 @@ Notes:
   "Enabled": false,
   "Multiplier": 3,
   "NemesisDeathPenalty": false,
-  "Notify": true
+  "Notify": true,
+  "TargetCommands": [ "target" ],
+  "NemesisCommands": [ "nemesis" ]
 }
 ```
 
@@ -351,9 +364,11 @@ The player ranked right above you is your target, and the one right below you is
 | `Enabled` | `false` | | Turn targets on. Needs `RankingMode` `Points`; with `Kda` it is disabled with a warning |
 | `Multiplier` | `3` | `1` to `10` | Points for killing your target, bonuses included, and for assisting in their death are multiplied by this |
 | `NemesisDeathPenalty` | `false` | | When your nemesis kills you, you also lose what the kill is worth (`Kill` plus its bonuses), on top of the normal death penalty. When they only assist, you also lose `Assist` |
-| `Notify` | `true` | | Private messages: your rank, target and nemesis when they change, the points of a target kill and the extra points your nemesis cost you |
+| `Notify` | `true` | | Private messages: your rank, target and nemesis when they change, the points of a target kill and the extra points your nemesis cost you. With `NotifyPenalties` on, the nemesis message shows everything that death cost you |
+| `TargetCommands` | `["target"]` | | Names of the command that shows your target, without `css_` or `!`. Same rules as `NearbyRanks.Commands`; `[]` disables it |
+| `NemesisCommands` | `["nemesis"]` | | The same for your nemesis |
 
-- Target and nemesis are the exact players above and below you, online or not. The messages only name the ones who are on the server.
+- Target and nemesis are the exact players above and below you, online or not. The automatic messages only name the ones who are on the server, while `target` and `nemesis` also show offline players, with their saved stats.
 - They are assigned when a round ends and stay the same until the next one ends, so there are none in the first round after the plugin loads. A player who joins gets theirs at the end of that round.
 - Turning it on also saves the stats when each round ends, like `RoundEnd.UpdateRanks`.
 - Only ranked players (`MinimumKillsRequired`) have a target. Bots, teamkills and suicides never count.
@@ -543,7 +558,9 @@ These values are `0` (off) by default. Set them to turn them on:
 | `HostageKillPenalty` | `-` the player who kills a hostage | Every hostage killed. Hostages only take damage with `mp_hostages_takedamage 1`, which is off by default in CS2 |
 | `C4PickUp` | `+` the player who picks up the bomb | Once per player and round. The bomb handed out at spawn does not count |
 | `C4DropPenalty` | `-` the player who drops the bomb | Every drop while alive. Dropping it by getting killed costs nothing |
-| `ChickenKillPenalty` | `-` the player who kills a chicken | Every chicken killed with a gun, a knife or the zeus. Grenades, fire and the bomb are free. The player gets a chat message |
+| `ChickenKillPenalty` | `-` the player who kills a chicken | Every chicken killed with a gun, a knife or the zeus. Grenades, fire and the bomb are free. The player gets a chat message even with `NotifyPenalties` off |
+
+`NotifyPenalties` (a general setting, default `false`) tells players in private, right when it happens, that they lost points: for dying, suicide, killing a teammate or assisting in it, killing a hostage, dropping the bomb and losing the round. There is one message per action with the total, for example `You killed yourself (-5 pts)`. Nothing is sent when no points were lost, either because that penalty is `0` or because the player had none left. To turn off only one of them, leave its text empty (`"penalty.death": ""`) in every `lang/` file you use.
 
 Bomb pickups and drops during freeze time are ignored, so handing the bomb to a teammate before the round starts is free.
 
@@ -576,6 +593,7 @@ Top cache: 4 entries | TTL: 20s | Last refresh: 2026-08-27 01:14:02 UTC
 Nearby: css_points | Range: 1
 Round end: update on | Rank change messages: on | New top 1: on
 Targets: on (x3), 12 assigned | Nemesis penalty: off
+Penalty messages: off
 cs2-tags: off
 Last autosave OK: 2026-08-27 01:13:44 UTC | Last error: none
 ```
@@ -612,6 +630,9 @@ Check `css_rank_status`, the `cs2-tags:` line. `missing` or `too old` means Umbr
 
 **`rank` says the data is still loading.**
 The load runs in the background right after the player joins, and a failed load is retried automatically (see above). If it never finishes, the database is unreachable: read `Last error` in `css_rank_status`.
+
+**Can I change the texts or the colors of the messages?**
+Yes, in `lang/*.json`. Chat messages accept color names such as `{lightred}`, `{gold}` or `{white}` instead of the `\u0007` codes: `"{lightred}You died {white}(-{0} pts)"`. Keep `{0}`, `{1}`... as they are, and reload the plugin afterwards. A name that does not exist is shown in the message as you wrote it. The menus have their own fixed colors. Keep a copy of your files, because updates replace `lang/`.
 
 **Can two servers share the ranking?**
 Yes, with MySQL. Give them the same database, update every server to the same plugin version, and keep `MinimumKillsRequired` equal.

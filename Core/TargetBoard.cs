@@ -45,6 +45,11 @@ public sealed class TargetBoard
         _pairs.Remove(steamId);
     }
 
+    public TargetPair? Get(string steamId)
+    {
+        return _pairs.GetValueOrDefault(steamId);
+    }
+
     public bool IsTarget(string? steamId, string? other)
     {
         return steamId != null && other != null &&

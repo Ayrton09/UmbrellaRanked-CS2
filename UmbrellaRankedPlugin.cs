@@ -111,8 +111,10 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
     // the bare chat words. Filled once in RegisterPluginCallbacks.
     private IReadOnlyList<string> _nearbyCommandNames = [];
     private readonly HashSet<string> _nearbyChatWords = new(StringComparer.Ordinal);
+    // The bare chat words of the target and nemesis commands; true for the nemesis ones.
+    private readonly Dictionary<string, bool> _targetChatWords = new(StringComparer.Ordinal);
 
-    public override string ModuleVersion => "1.7.0";
+    public override string ModuleVersion => "1.8.0";
     public override string ModuleAuthor => "Ayrton09";
     public override string ModuleDescription => string.Empty;
 
@@ -214,7 +216,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
 
         // After RankingMode: Targets depends on it.
         config.Targets ??= new UmbrellaRankedConfig.TargetsSettings();
-        foreach (var warning in UmbrellaRankedConfig.TargetsSettings.Normalize(config.Targets, config.RankingMode))
+        foreach (var warning in UmbrellaRankedConfig.TargetsSettings.Normalize(config.Targets, config.RankingMode, config.NearbyRanks.Commands))
         {
             Logger.LogWarning("{Warning}", warning);
         }
@@ -593,7 +595,8 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         }
         else if (isTeamKill)
         {
-            rankService.TryRecordTeamKill(attacker!, Config.Points.TeamKillPenalty);
+            rankService.TryRecordTeamKill(attacker!, Config.Points.TeamKillPenalty, out var teamKillLost);
+            NotifyPenalty(attacker!, "penalty.teamkill", teamKillLost);
 
             // Only a teammate of the victim: an enemy who had hurt them did nothing wrong.
             if (Config.Points.TeamKillAssistPenalty > 0 &&
@@ -603,7 +606,8 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
                 !IsSamePlayer(assister, victim) &&
                 IsSameTeam(assister!, victim!))
             {
-                rankService.TryRecordPoints(assister!, -Config.Points.TeamKillAssistPenalty);
+                rankService.TryRecordPoints(assister!, -Config.Points.TeamKillAssistPenalty, out var assistLost);
+                NotifyPenalty(assister!, "penalty.teamkill_assist", assistLost);
             }
         }
         else if (IsRealPlayer(attacker) && !isSuicide)
@@ -650,13 +654,35 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
                 ? 0
                 : IsSamePlayer(nemesis, attacker) ? GetKillPointValue(@event) : Config.Points.Assist;
 
-            if (rankService.TryRecordDeath(victim!, GetDeathPenaltyValue(@event, isSuicide, isTeamKill) + nemesisPenalty) && nemesisPenalty > 0)
+            var deathPenalty = GetDeathPenaltyValue(@event, isSuicide, isTeamKill);
+            rankService.TryRecordDeath(victim!, deathPenalty + nemesisPenalty, out var lost);
+
+            // One message per death. The nemesis one tells the whole loss when deaths are
+            // announced too, and only the extra part when they are not.
+            if (nemesisPenalty > 0 && Config.Targets.Notify)
             {
-                NotifyTarget(victim!, "nemesis.penalty", nemesis!, nemesisPenalty);
+                var announced = Config.NotifyPenalties ? lost : ScoringRules.NemesisLoss(lost, deathPenalty);
+                if (announced > 0)
+                {
+                    NotifyTarget(victim!, "nemesis.penalty", nemesis!, announced);
+                }
+            }
+            else if (lost > 0 && Config.NotifyPenalties)
+            {
+                PrintLocalized(victim!, isSuicide ? "penalty.suicide" : "penalty.death", lost);
             }
         }
 
         return HookResult.Continue;
+    }
+
+    /// <summary>With NotifyPenalties, tells the player the points they just lost.</summary>
+    private void NotifyPenalty(CCSPlayerController player, string key, int lost)
+    {
+        if (lost > 0 && Config.NotifyPenalties)
+        {
+            PrintLocalized(player, key, lost);
+        }
     }
 
     private bool IsTargetOf(CCSPlayerController hunter, CCSPlayerController? victim)
@@ -714,9 +740,16 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         }
 
         var player = Utilities.GetPlayerFromSlot(slot);
-        if (IsRealPlayer(player) && rankService.TryRecordPoints(player!, -Config.Points.ChickenKillPenalty))
+        if (!IsRealPlayer(player))
         {
-            PrintLocalized(player!, "chicken.penalty", Config.Points.ChickenKillPenalty);
+            return HookResult.Continue;
+        }
+
+        // Always announced: nobody expects a chicken to cost points.
+        rankService.TryRecordPoints(player!, -Config.Points.ChickenKillPenalty, out var lost);
+        if (lost > 0)
+        {
+            PrintLocalized(player!, "chicken.penalty", lost);
         }
 
         return HookResult.Continue;
@@ -836,7 +869,8 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
             TryGetCompetitiveRankService(out var rankService) &&
             IsRealPlayer(@event.Userid))
         {
-            rankService.TryRecordPoints(@event.Userid!, -Config.Points.HostageKillPenalty);
+            rankService.TryRecordPoints(@event.Userid!, -Config.Points.HostageKillPenalty, out var lost);
+            NotifyPenalty(@event.Userid!, "penalty.hostage", lost);
         }
 
         return HookResult.Continue;
@@ -873,7 +907,8 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
             IsRealPlayer(player) &&
             IsPlayerAlive(player!))
         {
-            rankService.TryRecordPoints(player!, -Config.Points.C4DropPenalty);
+            rankService.TryRecordPoints(player!, -Config.Points.C4DropPenalty, out var lost);
+            NotifyPenalty(player!, "penalty.c4_drop", lost);
         }
 
         return HookResult.Continue;
@@ -1360,6 +1395,139 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         RunBackground(() => ExecuteNearbyRanksCommandAsync(session), "nearby ranks command");
     }
 
+    /// <summary>Tells a player who their target (or nemesis) is, the points between them and where they are.</summary>
+    private void ShowTarget(CCSPlayerController? player, bool nemesis)
+    {
+        if (!TryPrepareLoadedPlayerCommand(player, out var session))
+        {
+            return;
+        }
+
+        if (TryAnswerTarget(player!, session, nemesis, out var absentId))
+        {
+            return;
+        }
+
+        RunBackground(async () =>
+        {
+            try
+            {
+                var stats = await _rankService!.GetSavedStatsAsync(absentId, _shutdownToken);
+                QueueForSession(session, caller =>
+                {
+                    // Everything is checked again: the round may have ended, the ranking may
+                    // have been paused or the other player may have joined in the meantime.
+                    if (TryAnswerTarget(caller, session, nemesis, out var currentId))
+                    {
+                        return;
+                    }
+
+                    if (!string.Equals(currentId, absentId, StringComparison.Ordinal))
+                    {
+                        // These stats are of the previous one. Not read again: asking once more is enough.
+                        PrintLocalized(caller, "rank.position.error");
+                    }
+                    else if (stats == null)
+                    {
+                        // Gone since the round ended: a prune deleted them.
+                        PrintLocalized(caller, "target.pending");
+                    }
+                    else
+                    {
+                        PrintTarget(caller, session, nemesis, currentId, stats.Name, stats.Points);
+                    }
+                });
+            }
+            catch (Exception exception) when (!IsExpectedShutdownException(exception))
+            {
+                Logger.LogError(exception, "Failed to read the target of a player.");
+                QueueForSession(session, caller =>
+                {
+                    // What is in memory now may be enough to answer without the database.
+                    if (!TryAnswerTarget(caller, session, nemesis, out _))
+                    {
+                        PrintLocalized(caller, "rank.position.error");
+                    }
+                });
+            }
+        }, "target command");
+    }
+
+    /// <summary>
+    /// Answers with what is in memory. Returns false when the other player is not there, with
+    /// their SteamID in <paramref name="absentId"/>, and then their saved stats are needed.
+    /// </summary>
+    private bool TryAnswerTarget(CCSPlayerController player, PlayerSession session, bool nemesis, out string absentId)
+    {
+        absentId = string.Empty;
+        if (!IsCompetitiveRankingEnabledForCurrentMap())
+        {
+            PrintLocalized(player, "rank.disabled");
+            return true;
+        }
+
+        // Before the pair, because a reset takes the kills away a moment earlier.
+        var kills = _rankService!.CaptureCurrentStats(session).Kills;
+        if (kills < Config.MinimumKillsRequired)
+        {
+            PrintLocalized(player, "nearby.unranked", Config.MinimumKillsRequired - kills, kills, Config.MinimumKillsRequired);
+            return true;
+        }
+
+        var pair = _targetBoard.Get(session.SteamId);
+        if (pair == null)
+        {
+            PrintLocalized(player, "target.pending");
+            return true;
+        }
+
+        var otherId = nemesis ? pair.NemesisSteamId : pair.TargetSteamId;
+        if (otherId == null)
+        {
+            PrintLocalized(player, nemesis ? "nemesis.none" : "target.none");
+            return true;
+        }
+
+        // Somebody who is or was just here: their points in memory are newer than the saved ones.
+        if (_sessionService!.TryGetSessionBySteamId(otherId, out var other) && other.IsLoaded)
+        {
+            PrintTarget(player, session, nemesis, otherId, other.LastKnownName, other.Points);
+            return true;
+        }
+
+        absentId = otherId;
+        return false;
+    }
+
+    private void PrintTarget(CCSPlayerController player, PlayerSession session, bool nemesis, string otherId, string name, int points)
+    {
+        var ownPosition = _targetBoard.Get(session.SteamId)?.Position ?? 0;
+        var position = nemesis ? ownPosition + 1 : ownPosition - 1;
+
+        // The pairs last the whole round, so a target can be passed before it ends.
+        var gap = (long)points - session.Points;
+        var gapText = gap == 0
+            ? T(player, "target.gap.tied")
+            : T(player, gap > 0 ? "target.gap.ahead" : "target.gap.behind", Math.Abs(gap));
+        PrintLocalized(player, nemesis ? "nemesis.info" : "target.info", position, ShortName(name), gapText, GetTeamText(player, otherId));
+    }
+
+    private string GetTeamText(CCSPlayerController player, string steamId)
+    {
+        if (!_sessionService!.TryGetSessionBySteamId(steamId, out var session) ||
+            !_sessionService.TryGetConnectedPlayer(session, out var other))
+        {
+            return T(player, "target.offline");
+        }
+
+        return (CsTeam)other.TeamNum switch
+        {
+            CsTeam.CounterTerrorist => "CT",
+            CsTeam.Terrorist => "T",
+            _ => T(player, "target.spectator")
+        };
+    }
+
     private void OnTopCommand(CCSPlayerController? player, CommandInfo commandInfo)
     {
         if (!TryPrepareLoadedPlayerCommand(player, out var session))
@@ -1553,6 +1721,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         Reply(player, commandInfo, $"Nearby: {(_nearbyCommandNames.Count > 0 ? string.Join(", ", _nearbyCommandNames.Select(name => "css_" + name)) : "off")} | Range: {Config.NearbyRanks.Range}");
         Reply(player, commandInfo, $"Round end: update {(Config.RoundEnd.IsActive || Config.Targets.Enabled ? "on" : "off")} | Rank change messages: {(Config.RoundEnd.NotifyRankChange ? "on" : "off")} | New top 1: {(Config.RoundEnd.AnnounceNewTop1 ? "on" : "off")}");
         Reply(player, commandInfo, $"Targets: {(Config.Targets.Enabled ? $"on (x{Config.Targets.Multiplier}), {_targetBoard.Count} assigned" : "off")} | Nemesis penalty: {(Config.Targets.Enabled && Config.Targets.NemesisDeathPenalty ? "on" : "off")}");
+        Reply(player, commandInfo, $"Penalty messages: {(Config.NotifyPenalties ? "on" : "off")}");
         Reply(player, commandInfo, $"cs2-tags: {(Config.Cs2Tags.Enabled ? _rankTagService?.StatusLine() ?? "off" : "off")}");
         Reply(player, commandInfo, $"Last autosave OK: {FormatStatusTime(autosave.LastSuccessUtc)} | Last error: {(string.IsNullOrWhiteSpace(autosave.LastError) ? "none" : autosave.LastError)}");
     }
@@ -1606,6 +1775,12 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
                     return HookResult.Handled;
                 }
 
+                if (_targetChatWords.TryGetValue(lowerMessage, out var nemesis))
+                {
+                    ShowTarget(player, nemesis);
+                    return HookResult.Handled;
+                }
+
                 return HookResult.Continue;
         }
     }
@@ -1643,14 +1818,14 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
 
                 if (positionValue > 0)
                 {
-                    player.PrintToChat(T(player, "rank.message", positionValue, stats.Points, stats.Kills, stats.Deaths, stats.Assists, stats.Kda, playtime));
+                    PrintLocalized(player, "rank.message", positionValue, stats.Points, stats.Kills, stats.Deaths, stats.Assists, stats.Kda, playtime);
                 }
                 else
                 {
-                    player.PrintToChat(T(player, "rank.unranked", stats.Points, stats.Kills, stats.Deaths, stats.Assists, stats.Kda, playtime));
+                    PrintLocalized(player, "rank.unranked", stats.Points, stats.Kills, stats.Deaths, stats.Assists, stats.Kda, playtime);
                 }
 
-                player.PrintToChat(T(player, "rank.details", stats.HeadshotPercentage, stats.Mvps, stats.Teamkills, stats.TeamkillPercentage));
+                PrintLocalized(player, "rank.details", stats.HeadshotPercentage, stats.Mvps, stats.Teamkills, stats.TeamkillPercentage);
             });
         }
         catch (Exception exception)
@@ -1701,7 +1876,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
 
                 if (result.Position <= 0)
                 {
-                    player.PrintToChat(T(player, "nearby.unranked", Math.Max(1, Config.MinimumKillsRequired - stats.Kills), stats.Kills, Config.MinimumKillsRequired));
+                    PrintLocalized(player, "nearby.unranked", Math.Max(1, Config.MinimumKillsRequired - stats.Kills), stats.Kills, Config.MinimumKillsRequired);
                     return;
                 }
 
@@ -1712,7 +1887,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
                 }
 
                 var kda = Config.RankingMode == RankingMode.Kda;
-                player.PrintToChat(T(player, "nearby.title", T(player, kda ? "top.mode.kda" : "top.mode.points")));
+                PrintLocalized(player, "nearby.title", T(player, kda ? "top.mode.kda" : "top.mode.points"));
                 var callerRow = result.Rows.FirstOrDefault(row => row.IsCaller);
                 var callerIndex = callerRow == null ? -1 : IndexOfRow(result.Rows, callerRow);
                 for (var i = 0; i < result.Rows.Count; i++)
@@ -1725,12 +1900,12 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
                     if (kda)
                     {
                         var gap = callerRow == null ? 0.0 : Math.Abs(row.Entry.Kda - callerRow.Entry.Kda);
-                        player.PrintToChat(T(player, key, row.Position, ShortName(row.Entry.Name), row.Entry.Kda, gap));
+                        PrintLocalized(player, key, row.Position, ShortName(row.Entry.Name), row.Entry.Kda, gap);
                     }
                     else
                     {
                         var gap = callerRow == null ? 0 : Math.Abs((long)row.Entry.Points - callerRow.Entry.Points);
-                        player.PrintToChat(T(player, key, row.Position, ShortName(row.Entry.Name), row.Entry.Points, gap));
+                        PrintLocalized(player, key, row.Position, ShortName(row.Entry.Name), row.Entry.Points, gap);
                     }
                 }
             });
@@ -2710,14 +2885,25 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
     /// </summary>
     private string T(CCSPlayerController? player, string key, params object[] args)
     {
-        var text = args.Length == 0
-            ? Localizer.ForPlayer(player, key)
-            : Localizer.ForPlayer(player, key, args);
+        string text;
+        try
+        {
+            text = args.Length == 0
+                ? Localizer.ForPlayer(player, key)
+                : Localizer.ForPlayer(player, key, args);
+        }
+        catch (FormatException)
+        {
+            // An edited text with a color that does not exist, such as "{lightredd}". It is
+            // shown as written, so whoever edited it sees the mistake.
+            return TextTemplate.Format(Localizer.ForPlayer(player, key), args);
+        }
 
         // CounterStrikeSharp returns the key itself when no culture has the string.
         if (!string.Equals(text, key, StringComparison.Ordinal) ||
             _englishFallback == null ||
-            !_englishFallback.TryGetValue(key, out var english))
+            !_englishFallback.TryGetValue(key, out var english) ||
+            english == null)
         {
             return text;
         }
@@ -2727,14 +2913,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         // culture, which is what CounterStrikeSharp's localizer uses.
         var template = english.ReplaceColorTags();
 
-        try
-        {
-            return args.Length == 0 ? template : string.Format(template, args);
-        }
-        catch (FormatException)
-        {
-            return template;
-        }
+        return args.Length == 0 ? template : TextTemplate.Format(template, args);
     }
 
     private void LoadEnglishFallback()
@@ -2757,7 +2936,16 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
 
     private void PrintLocalized(CCSPlayerController player, string key, params object[] args)
     {
-        player.PrintToChat(T(player, key, args));
+        var text = T(player, key, args);
+
+        // A text left empty in the language file turns that message off.
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return;
+        }
+
+        // The game ignores a color at the very start of a chat line, so a space goes first.
+        player.PrintToChat(char.IsControl(text[0]) ? " " + text : text);
     }
 
     private void BroadcastLocalized(string key, params object[] args)
@@ -2769,7 +2957,7 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
 
         foreach (var player in players)
         {
-            player.PrintToChat(T(player, key, args));
+            PrintLocalized(player, key, args);
         }
     }
 
@@ -2856,6 +3044,22 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
         if (_nearbyCommandNames.Count == 0)
         {
             Logger.LogInformation("NearbyRanks.Commands is empty: the command is disabled.");
+        }
+
+        _targetChatWords.Clear();
+        if (Config.Targets.Enabled)
+        {
+            foreach (var name in Config.Targets.TargetCommands)
+            {
+                AddCommand("css_" + name, "Show the player ranked right above you.", (player, _) => ShowTarget(player, nemesis: false));
+                _targetChatWords[name] = false;
+            }
+
+            foreach (var name in Config.Targets.NemesisCommands)
+            {
+                AddCommand("css_" + name, "Show the player ranked right below you.", (player, _) => ShowTarget(player, nemesis: true));
+                _targetChatWords[name] = true;
+            }
         }
 
         // Distinct lambdas on purpose: CSSharp keys command listeners by delegate, and
@@ -3185,14 +3389,18 @@ public sealed class UmbrellaRankedPlugin : BasePlugin, IPluginConfig<UmbrellaRan
             var won = team == winnerTeam;
             var points = won ? Config.Points.TeamWin : -Config.Points.TeamLossPenalty;
 
+            int lost;
             if (recordRounds)
             {
-                rankService.TryRecordRoundResult(player, team == (int)CsTeam.CounterTerrorist, won, points);
+                rankService.TryRecordRoundResult(player, team == (int)CsTeam.CounterTerrorist, won, points, out lost);
             }
             else
             {
-                rankService.TryRecordPoints(player, points);
+                rankService.TryRecordPoints(player, points, out lost);
             }
+
+            // A won round never takes points away.
+            NotifyPenalty(player, "penalty.team_loss", lost);
         }
     }
 

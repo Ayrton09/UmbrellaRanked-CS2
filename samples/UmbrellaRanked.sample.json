@@ -15,6 +15,7 @@
   "RankingMode": "Points",
   "BotKillPoints": true,
   "IgnoreFireTeamKills": false,
+  "NotifyPenalties": false,
   "Points": {
     "Kill": 2,
     "HeadshotBonus": 1,
@@ -58,7 +59,9 @@
     "Enabled": false,
     "Multiplier": 3,
     "NemesisDeathPenalty": false,
-    "Notify": true
+    "Notify": true,
+    "TargetCommands": [ "target" ],
+    "NemesisCommands": [ "nemesis" ]
   },
   "RoundEnd": {
     "UpdateRanks": false,

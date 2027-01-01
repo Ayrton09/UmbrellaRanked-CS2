@@ -102,24 +102,26 @@ public sealed class RankService
         return session.TryApplyMvp(points);
     }
 
-    public bool TryRecordTeamKill(CCSPlayerController player, int penaltyPoints)
+    public bool TryRecordTeamKill(CCSPlayerController player, int penaltyPoints, out int lost)
     {
+        lost = 0;
         if (!_sessionService.TryGetSession(player, out var session))
         {
             return false;
         }
 
-        return session.TryApplyTeamKill(penaltyPoints);
+        return session.TryApplyTeamKill(penaltyPoints, out lost);
     }
 
-    public bool TryRecordRoundResult(CCSPlayerController player, bool playedAsCounterTerrorist, bool won, int points)
+    public bool TryRecordRoundResult(CCSPlayerController player, bool playedAsCounterTerrorist, bool won, int points, out int lost)
     {
+        lost = 0;
         if (!_sessionService.TryGetSession(player, out var session))
         {
             return false;
         }
 
-        return session.TryApplyRoundResult(playedAsCounterTerrorist, won, points);
+        return session.TryApplyRoundResult(playedAsCounterTerrorist, won, points, out lost);
     }
 
     public bool TryRecordMatchResult(CCSPlayerController player, MatchResult result)
@@ -132,14 +134,15 @@ public sealed class RankService
         return session.TryApplyMatchResult(result);
     }
 
-    public bool TryRecordDeath(CCSPlayerController player, int penaltyPoints)
+    public bool TryRecordDeath(CCSPlayerController player, int penaltyPoints, out int lost)
     {
+        lost = 0;
         if (!_sessionService.TryGetSession(player, out var session))
         {
             return false;
         }
 
-        return session.TryApplyDeath(penaltyPoints);
+        return session.TryApplyDeath(penaltyPoints, out lost);
     }
 
     public bool TryRecordAssist(CCSPlayerController player, int points)
@@ -154,12 +157,19 @@ public sealed class RankService
 
     public bool TryRecordPoints(CCSPlayerController player, int points)
     {
+        return TryRecordPoints(player, points, out _);
+    }
+
+    /// <param name="lost">The points really lost: they never go below 0, and nothing is lost when it is not recorded.</param>
+    public bool TryRecordPoints(CCSPlayerController player, int points, out int lost)
+    {
+        lost = 0;
         if (!_sessionService.TryGetSession(player, out var session))
         {
             return false;
         }
 
-        return session.TryApplyPoints(points);
+        return session.TryApplyPoints(points, out lost);
     }
 
     public PlayerRankStats CaptureCurrentStats(PlayerSession session)
@@ -310,6 +320,12 @@ public sealed class RankService
         }
 
         return new NearbyRanksResult(position, []);
+    }
+
+    /// <summary>The saved stats of any player, or null when they have none.</summary>
+    public Task<PlayerRankStats?> GetSavedStatsAsync(string steamId, CancellationToken cancellationToken)
+    {
+        return _repository.LoadPlayerStatsAsync(steamId, cancellationToken);
     }
 
     public Task<IReadOnlyDictionary<string, int>> GetRankPositionsAsync(IReadOnlyCollection<string> steamIds, int minimumKills, RankingMode rankingMode, int hideInactiveDays, CancellationToken cancellationToken)

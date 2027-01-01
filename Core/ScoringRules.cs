@@ -10,4 +10,13 @@ public static class ScoringRules
     {
         return victimIsBot && !botKillPoints ? 0 : points;
     }
+
+    /// <summary>
+    /// How much of what a death really cost is the nemesis' part. Points stop at 0, so the
+    /// normal death penalty is counted first and the nemesis only gets what is left.
+    /// </summary>
+    public static int NemesisLoss(int totalLost, int deathPenalty)
+    {
+        return Math.Max(0, totalLost - deathPenalty);
+    }
 }
